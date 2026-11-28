@@ -20,6 +20,7 @@ when the keys arrive. Two things were learned from the first real run (Claude Co
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -117,6 +118,7 @@ def handoff_steps(host, presses=3, settle=1.5, adopt_wait=25.0, new_wait=40.0, d
 
 
 BLOCKED = 'Blocked by hook'
+NEW_REFUSED = re.compile(r"'/new' is disabled while a task is in progress")
 
 
 def _signature(text):
@@ -197,6 +199,11 @@ def new_conversation(terminal, wait, press, screen, sleep=time.sleep, clock=time
                 press(command(terminal, key='enter'))
                 sleep(1.0)
                 continue
+        elif len(NEW_REFUSED.findall(text)) > len(NEW_REFUSED.findall(before)) or read_state(text) == 'busy':
+            # A turn started under the typed /new: a request blocked by the hook still opens one in Codex when its
+            # subagents' messages are waiting (measured 2026-11-28, 0.172), and Codex refuses /new until it ends.
+            raise RuntimeError('a Codex turn is running, so /new was refused; the carry line was not typed. Orbit '
+                               'tries again when that turn ends')
         elif CODEX_WHERE in text and answered < 2:
             press(command(terminal, key='enter'))         # 1. Use current Git worktree (selected)
             answered += 1
