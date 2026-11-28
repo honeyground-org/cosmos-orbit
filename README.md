@@ -412,6 +412,10 @@ a habit:
      transcript, and the run carries the Claude session's marks) is that session's sub-task and gets no
      task of its own; `ORBIT=on` still attaches it. A Codex pane a person opens is never affected; a
      `codex exec` a person runs by hand from such a shell looks the same and is logged in hooks.log.
+     The other way round, a `claude -p` run a Codex session launched (Claude Code tells its hooks
+     `CLAUDE_CODE_ENTRYPOINT=sdk-cli`, and the run carries the Codex session's `CODEX_THREAD_ID`) is that Codex
+     session's helper: no task, and it never takes the Codex pane, so the Codex session is still found there
+     when its turn ends. A Claude Code a person opens from a Codex shell (`cli`) attaches as before.
 4. Every revision is kept with its number, time, origin, reason and what it added; the brief shows
    `DONE (rev N)`, and the dashboard lists the revisions.
 5. A change that arrives while the review runs is queued, not lost; a verified verdict then reopens
@@ -618,6 +622,13 @@ Code) or rollout (Codex) and hands the work over to a fresh session at a measure
      `/new`. Orbit reads the whole visible screen in both terminals. Measured after that: the request was
      blocked, `/new` and the question answered, and the fresh Codex session took the task over 6 seconds later
      and ran the carried request, nothing typed by hand.
+
+     **Codex with subagents (codex-cli 0.172, measured 2026-11-28).** A request the hook blocks still opens a
+     turn when the session's subagents have messages waiting; Codex then refuses `/new` ("'/new' is disabled
+     while a task is in progress"). Orbit sees the refusal or the running turn right after `/new`, records the
+     attempt as failed with that reason, and tries again when that turn ends (three attempts in all). Helpers
+     the session ran with `claude -p` no longer take its pane, which had made the handoff at the end of the
+     turn skip the session as replaced.
 
      **Measured on a real session (Claude Code 2.1, cmux, 2026-11-04): the request typed after the
      checkpoint was held, `/clear` typed, and the fresh session in the same pane took the task over 2

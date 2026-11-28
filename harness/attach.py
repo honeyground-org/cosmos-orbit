@@ -1790,8 +1790,18 @@ def delegated(host, payload=None, environ=None):
     work. An explicit ORBIT=on still attaches it; ORBIT=off was always the way to say it outright.
 
     Not told apart: a person who runs `codex exec` by hand from a shell a Claude Code session opened (`! codex
-    exec …`). The environment and the transcript are the same; it is logged once (hooks.log) with the way back."""
+    exec …`). The environment and the transcript are the same; it is logged once (hooks.log) with the way back.
+
+    The other way round: a `claude -p` run a Codex session started. Claude Code gives its hooks
+    CLAUDE_CODE_ENTRYPOINT=sdk-cli for -p (cli in a pane a person opens), and the run inherits the Codex session's
+    CODEX_THREAD_ID and its cmux surface. Measured 2026-11-28 23:51 KST (Codex 0.172, Claude Code 2.1.330): a Codex
+    session in Splice Room ran Claude helpers with -p; each helper's hooks noted the Codex pane as its own, so the
+    Codex session read as replaced in its pane and the automatic handoff at the end of its turn never ran."""
     env = os.environ if environ is None else environ
+    if host == 'claude':
+        if env.get('CODEX_THREAD_ID') and env.get('CLAUDE_CODE_ENTRYPOINT') == 'sdk-cli':
+            return 'a claude -p run launched from a Codex session'
+        return None
     if host != 'codex' or not (env.get('CLAUDE_CODE_SESSION_ID') or env.get('CLAUDECODE')):
         return None
     path = (payload or {}).get('transcript_path')
