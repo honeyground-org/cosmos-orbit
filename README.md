@@ -964,6 +964,43 @@ request asked with it (`코드모드 끄고 로그인 화면을 브라우저로 
 off|on` does the same by hand. A question about it (`코드모드 끌 수 있어?`) or work on such a feature goes to the session;
 already that way, a Codex session, or turning it on for a route on another service is answered in one line.
 
+## Several Claude accounts, switched without a proxy
+
+A proxy in front of Claude Code (`env.ANTHROPIC_BASE_URL` in `~/.claude/settings.json`) can move requests between
+accounts, but every open session reads that setting and Claude Code refuses Code Mode "through a gateway or proxy":
+on 2026-11-30 a Code Mode session, whose only tool is the script runner, had 11 calls in a row refused. Orbit switches
+accounts by changing Claude Code's own sign-in instead (the keychain item `Claude Code-credentials` and the profile in
+`~/.claude.json`). Requests still go straight to Anthropic, Code Mode stays, and every open session, its subagents and
+teammates use the new account within 30 seconds (Claude Code reads the sign-in again once its cache is that old).
+
+```
+cosmos-orbit account add [--email A]     # Claude Code's own browser sign-in, in a private folder
+cosmos-orbit account import              # the account Claude Code is signed in to now (--teamclaude: a proxy's)
+cosmos-orbit account                     # every account, like a proxy's status
+cosmos-orbit account switch 2 · status 2 · on|off 2 · priority 2 5 · remove 2 · auto on|off · threshold 98
+```
+
+```
+> 1 you@example.com  Your Org · team · max 5x · priority 100  [in use]
+    5-hour    [██████░░░░░░░░░░░░]  31%  resets in 3h05m (14:30)
+    Weekly    [██████████░░░░░░░░]  53%  resets in 4d7h (12-04 19:00)
+    Fable wk  [█████░░░░░░░░░░░░░]  29%  resets in 4d7h (12-04 19:00)
+    Login     access token valid 6h06m (Claude Code renews it) · refresh token expires in 28d18h (2026-12-29)
+```
+
+Sign-ins live in your keychain (`cosmos-orbit-account-<accountUuid>`), never in a file; `accounts.json` keeps who each
+account is, its priority, on or off, and the usage last read (Anthropic's `/api/oauth/usage`, what `/usage` shows).
+Before switching away, Orbit copies Claude Code's current item back into that account's slot, so the tokens Claude Code
+renewed are never lost; it renews only accounts Claude Code is not using. With `auto on` (the default) the round reads
+the account in use every few minutes and switches when it reaches the threshold (98%) of its 5-hour or weekly window,
+or at once when a session stops at its limit: to the account with room, lower priority first, then the weekly window
+that resets soonest. Not on a per-minute rate limit, and not twice within two minutes. The session that stopped is sent
+back by the round 35 seconds after the switch (not after the usual five-minute wait); each session open across a switch
+hears it once at its next prompt, with its stopped subagents listed by the agent id that resumes them.
+
+A session whose every tool the host refuses (Code Mode withdrawn, say) is no longer sent back to work: the Stop tells
+you once, with the way out (`코드모드 꺼줘` here, or `cosmos-orbit route run claude --carry`), and the round leaves it.
+
 ## Messages between sessions: an idle session wakes up by itself
 
 Sessions can talk to each other: Codex to Claude Code, Claude Code to Claude Code, through a mailbox
