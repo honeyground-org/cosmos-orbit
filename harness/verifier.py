@@ -187,7 +187,7 @@ def _tool_runs(path, since):
     Claude Code's completion notice; None while it runs or when nothing tells), its input as text, the folder it ran
     in, whether it may write and whether it leaves a process running; start is `since` to the millisecond. None when
     that cannot be told (no file, no timestamps, or the readable tail starts after `since`)."""
-    from .attribution import call_effect, repl_leaves_work
+    from .attribution import call_effect, repl_after_claim, repl_effect, repl_leaves_work
     from .continuity import tail_lines
     start = _stamp(since)
     if not path or start is None:
@@ -265,10 +265,20 @@ def _tool_runs(path, since):
         if run['provider'] == 'claude' and call.get('name') == 'REPL' and run.get('eval') and run['end']:
             # An ended script: what it did is in its own calls. Only work it chained with .then may still run.
             code = (call.get('input') or {}).get('code') if isinstance(call.get('input'), dict) else ''
-            if run['writes'] and repl_leaves_work(code):
+            rest = repl_after_claim(code)
+            if rest is not None and not run.get('late'):
+                code = rest                              # what it did before its claim is in the reviewed tree
+            if run['writes'] and (repl_leaves_work(code) or run.get('late')):
+                # Work it did not wait for (repl_leaves_work), or output it printed after it ended: it ran on.
                 run['background'], run['finished'] = True, run.get('late')
             else:
                 run['writes'] = run['background'] = False
+        elif run['provider'] == 'claude' and call.get('name') == 'REPL' and not run['end']:
+            # A script still running is judged by its code (until it ends); the one that made the claim, by the
+            # part after its claim: the rest is in the tree the review starts from (repl_after_claim).
+            rest = repl_after_claim((call.get('input') or {}).get('code') if isinstance(call.get('input'), dict) else '')
+            if rest is not None:
+                run['writes'], run['background'] = repl_effect(rest)
         if run.get('job'):
             run['background'] = True                     # it runs until Claude Code's notice names it
         run['cwd'] = run['cwd'] or workdir
@@ -302,6 +312,33 @@ def _repl_scripts(runs, evals):
 def _names(text, path):
     """Whether `text` names `path` as a path, not as part of a longer name ("notes" is not in "notes-b.md")."""
     return re.search(r'(?<![\w.-])' + re.escape(path) + r'(?![\w.-])', text) is not None
+
+
+PATH_STEP = re.compile(r'/[\w.@%+=:,~-]+')
+GLOB_CHARS = '*?[{'
+
+
+def _names_above(text, path, top):
+    """Whether `text` names the folder at the top of `path` as `path`'s own: `top` alone (`cd build && make`),
+    or `top/a/…` where `path` lies under `top/a/…` (a glob there covers what it could match). A name that goes on
+    into another branch does not: `.orbit-evidence/T1/d7.py` is one task's file in a folder every task of a shared
+    workspace writes into, and says nothing about `.orbit-evidence/T2/notes.md`.
+
+    Measured 2026-11-30: a session's claim script named its own evidence (`.orbit-evidence/4ac1b10399c3/…`), and a
+    file another session wrote under `.orbit-evidence/b10750fb7cc5/` during the review was taken for its own change
+    because the two share the top folder; the pass was sent back to claim again."""
+    for found in re.finditer(r'(?<![\w.-])' + re.escape(top) + r'(?![\w.-])', text):
+        named, at = top, found.end()
+        step = PATH_STEP.match(text, at)
+        while step:
+            named, at = named + step.group(), step.end()
+            step = PATH_STEP.match(text, at)
+        if text[at:at + 1] in tuple(GLOB_CHARS) and path.startswith(named):
+            return True
+        named = named.rstrip('/')
+        if path == named or path.startswith(named + '/'):
+            return True
+    return False
 
 
 def _reach(run, how):
@@ -383,7 +420,7 @@ def paths_moved_by(transcript, since, moved, root, excused=(), blamed=None, reas
                 reached = 'named' if _names(run['text'], clean) else None
             else:                                        # `reasons` keeps which of these reached it (_reach)
                 reached = ('folder' if folder == top
-                           else 'named' if _names(run['text'], clean) or _names(run['text'], top)
+                           else 'named' if _names(run['text'], clean) or _names_above(run['text'], clean, top)
                            else 'deleted' if changed is None
                            else 'changed_while_running' if opened - RUN_SLACK <= changed <= closed + RUN_SLACK
                            else None)

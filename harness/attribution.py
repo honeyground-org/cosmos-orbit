@@ -483,10 +483,109 @@ def repl_effect(code):
     return writes, background or (writes and repl_leaves_work(blanked))
 
 
+JS_AWAIT = re.compile(r'(?<![\w$.])await\b')
+JS_GOES_ON = '=([{,+-*/%&|^!?:<>'                  # a line ending on one of these goes on on the next
+
+
+def _depths(code):
+    """The bracket depth before each character of a blanked script (its strings and comments are gone)."""
+    depth, out = 0, []
+    for c in code:
+        out.append(depth)
+        if c in '([{':
+            depth += 1
+        elif c in ')]}':
+            depth = max(0, depth - 1)
+    out.append(depth)
+    return out
+
+
+def _line_goes_on(code, at):
+    """Whether the line break at `at` continues the expression: the next line starts a member access (`.then`), or
+    this one ends on an operator, a comma, an opening bracket or an arrow."""
+    after, before = code[at + 1:].lstrip(), code[:at].rstrip()
+    return after.startswith('.') or after.startswith('?.') or before.endswith('=>') or (
+        bool(before) and before[-1] in JS_GOES_ON)
+
+
+def _awaited(code, depth, at):
+    """Whether the script waits for the chain at `at`: an `await` before it whose operand reaches it (the bracket
+    depth never drops below the await's, and no `,` `;` or line break ends the operand at that depth), and, when a
+    block opened after that `await` holds it (a callback's body), the statement it is in returns or awaits it."""
+    for found in JS_AWAIT.finditer(code, 0, at):
+        base, j, reaches = depth[found.start()], found.end(), True
+        while j < at:
+            c, d = code[j], depth[j]
+            if d < base or (d == base and (c in ',;' or (c == '\n' and not _line_goes_on(code, j)))):
+                reaches = False
+                break
+            j += 1
+        if not reaches or depth[at] < base:
+            continue                                     # `(await x).then(…)`: the chain is outside what it waits for
+        need, brace = depth[at], None                    # the innermost bracket that holds it, outwards to a brace
+        for k in range(at - 1, found.end() - 1, -1):
+            if code[k] in '([{' and depth[k] == need - 1:
+                if code[k] == '{':
+                    brace = k
+                    break
+                need -= 1
+        if brace is None:
+            return True
+        inner, start = depth[brace] + 1, brace + 1
+        for k in range(brace + 1, at):
+            if depth[k] == inner and (code[k] == ';' or (code[k] == '\n' and not _line_goes_on(code, k))):
+                start = k + 1
+        if re.match(r'(?:return|await)\b', code[start:at].lstrip()):
+            return True
+    return False
+
+
 def repl_leaves_work(code):
-    """Whether a REPL script chains work with .then: it may still run after the script has ended."""
+    """Whether a REPL script chains work with .then that it does not wait for: that work may still run after the
+    script has ended. A `.then` inside what an `await` waits for ended with the script.
+
+    Measured 2026-11-30: `await Promise.all(names.map(c => $`… ${c} --help`.text().then(t => [c, t])))` (a script that
+    only read help pages) was held to be running "until now", so every file other sessions wrote in the shared folder
+    after it started was taken for this session's own: two passing reviews were sent back to claim again.
+    A script that cannot be read is held to its `.then` as before (the safe side)."""
     scanned = _js_scan(str(code or ''))
-    return JS_THEN.search(scanned[0] if scanned else str(code or '')) is not None
+    if not scanned:
+        return JS_THEN.search(str(code or '')) is not None
+    blanked = scanned[0]
+    depth = _depths(blanked)
+    return any(not _awaited(blanked, depth, found.start()) for found in JS_THEN.finditer(blanked))
+
+
+ORBIT_CLAIM = re.compile(r'cosmos-orbit\s+claim\b')
+
+
+def repl_after_claim(code):
+    """What a REPL script runs after its one `cosmos-orbit claim` statement, or None when that cannot be cut out:
+    no claim or several, a claim that is not a top-level `$` template statement (inside a loop, a call or a block),
+    or a rest that cannot be read. '' when the claim is its last statement.
+
+    A review starts from the tree the claim's checks record, so what the script did before that statement is in the
+    tree the review starts from; only the rest runs while the review does. Measured 2026-11-30: a script that wrote its
+    evidence, then claimed, then only polled for the verdict was still running when another session wrote a file in
+    the shared folder, and the pass was set aside as this session's own change."""
+    text = str(code or '')
+    found = list(ORBIT_CLAIM.finditer(text))
+    if len(found) != 1:
+        return None
+    opened = text.rfind('`', 0, found[0].start())
+    if opened < 1 or text[opened - 1] != '$':
+        return None
+    before = _js_scan(text[:opened])
+    if before is None or _depths(before[0])[-1] != 0:
+        return None
+    for cut in range(found[0].end(), len(text)):
+        if text[cut] not in ';\n':
+            continue
+        head = _js_scan(text[:cut + 1])
+        if head is not None and _depths(head[0])[-1] == 0:
+            rest = text[cut + 1:]
+            return rest if _js_scan(rest) is not None else None
+    return '' if _js_scan(text) is not None else None
 
 
 def call_effect(provider, call, output=''):
