@@ -37,6 +37,15 @@ GROUPS = [
          'Who types into a session\'s terminal (cmux, tmux): auto = Orbit types /clear at a handoff and wakes an idle session for a message; tell (default) = Orbit only tells.'),
         ('cosmos-orbit patrol --once   ·   cosmos-orbit supervision auto|tell',
          "Orbit's round, every minute inside the dashboard: a question waiting for you is told at once (terminal, and the desktop when the terminal posts no banner), again after 30 min and 2 h, and an hour before the 12-hour close; a session idle 5 min with work left and no supervisor is sent back (auto), at most twice per idle stretch, then you are told. ORBIT_PATROL=off stops the round."),
+        ('cosmos-orbit machine   ·   cosmos-orbit machine on|off',
+         "This machine's room. Before a heavy command (a test suite, a type check, a build: npm run typecheck, tsc, "
+         'vitest, next build, xcodebuild, docker build, …) the PreToolUse hook measures the memory the kernel can still '
+         'give, its pressure and the free disk, and what that kind of command took here (learned from its running '
+         'processes, every call and every round); when there is no room beside the ones running it is refused with the '
+         'reason and waits. One alone always starts unless the kernel reports critical pressure (warn: one at a time). Under pressure or with the disk '
+         'under half the memory, no idle session is woken (machine_busy). Built in on; ORBIT_MACHINE=off as a command '
+         'prefix runs one anyway. Without a value: what is measured now, the sizes learned, what runs, recent grants '
+         'and refusals.'),
         ('cosmos-orbit wake --session ID [--surface PANE] [--from NAME] [--when-busy wait|skip] [--check]',
          'A sender calls this right after delivering a message: the receiving session is woken when its input line is empty. Your own typing is never erased.'),
         ('cosmos-orbit account   ·   cosmos-orbit account add [--email ADDRESS]   ·   account import [--teamclaude [PATH]]   ·   account switch N   ·   account status [N] [--refresh]',

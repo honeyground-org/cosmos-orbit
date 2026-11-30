@@ -13,6 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+os.environ['ORBIT_MACHINE'] = 'off'   # the machine's room is checked with fixtures in verify_machine.py, never the host's memory here
 
 for _marker in ('CLAUDECODE', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID'):  # these runs stand for sessions a person opened,
     os.environ.pop(_marker, None)                                    # not ones an agent delegated (attach.delegated)

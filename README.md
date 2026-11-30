@@ -74,6 +74,7 @@ Everything else is left to the native CLI, and Orbit judges itself by one thing:
 | **Finished work closes in order** | When the review verifies a round you pick end, continue or keep; a session with no prompt for 3 days is closed the same way (handoff, memory with Brain, `/exit`), as complete or as stopped with work left. | Idle terminals no longer hold memory for days, and the session list says which work was finished ([details](#after-days-without-a-prompt-the-session-closes)). |
 | **Messages wake an idle session** | When another session (Codex or Claude Code) sends a message, **the receiving session is woken by itself** once its input line is empty. **Your own typing is never erased.** | No more typing "check it" into a session to make it read its mail ([details](#messages-between-sessions-an-idle-session-wakes-up-by-itself)). |
 | **Self-evolution in two layers** | **What your use teaches stays on your machine as data; only general fixes can reach the code**, through four gates. | Orbit improves without the code becoming personal ([details](#self-evolution-agent-orbit-improves-itself-without-making-the-code-personal)). |
+| **The machine's room** | Before a type check, a test suite or a build, the hook measures the memory, the kernel's pressure, the disk and what that kind of command took here; **with no room beside the ones running, it waits**. One alone always runs. Under pressure no idle session is woken. | Parallel sessions and subagents no longer fill the memory together until the system kills hundreds of processes ([details](#the-machines-room-heavy-commands-wait-their-turn)). |
 | **One view of all of it** | The engine room and `cosmos-orbit watch` show tasks, evidence, reviews, the handoff mode, the panes a message can wake and the self-evolution mode. | What Orbit did is visible, not assumed ([details](#observe-the-same-work)). |
 
 ## Attach Orbit to the session you already use
@@ -870,6 +871,43 @@ tmux pane; with none of them the command asks for `--global`. Session overrides 
 `handoff`, editable by hand (`patterns` is a list of regular expressions for your own scripts). **To turn it off:**
 `cosmos-orbit offload off --global` (or `reset --global`, since off is the built-in mode); `cosmos-orbit hooks
 uninstall` removes the hook altogether.
+
+## The machine's room: heavy commands wait their turn
+
+Every limit Orbit had was per session (at most 5 subagents at once, one handoff point each). On 2026-11-30 21:44
+(macOS, 24 GB of memory) three tasks under automatic supervision and five subagents, each in its own worktree, ran
+`npm run typecheck` and vitest again and again. The kernel's own record (`JetsamEvent-*.ips`) showed 43 node
+processes holding 21 GB and one tsc 4.4 GB; it killed 739 processes. The disk was 97 % full, so nothing could be paged
+out. Each session kept its own limit; nothing counted the machine.
+
+Before a heavy command (a test suite as offload knows them, a type check, a build: `npm run typecheck|build`, `tsc`,
+`next build`, Vite, webpack, Turbo, `xcodebuild`, `swift build|test`, Gradle, `cargo build|check`, `go build`,
+`docker build`, `docker compose up`, also through `offload run`), the same PreToolUse hook measures, at that call:
+
+- the memory the system can still give (macOS `kern.memorystatus_level` of `hw.memsize`; Linux `MemAvailable`) and
+  the kernel's memory pressure (`kern.memorystatus_vm_pressure_level`);
+- the free disk on Orbit's volume;
+- the heavy commands running now (one `ps`: each command with its whole process tree, `node …/.bin/tsc` counted
+  as tsc) and the places granted in the last 2 minutes: a granted command seen running holds what it has not grown
+  into yet, one not seen within 20 seconds holds nothing (it ended);
+- what that kind of command took **on this machine**: the largest tree seen, learned at every heavy call and on each
+  round, forgotten after 30 days. A kind never measured counts an eighth of the memory.
+
+The rule uses shares of the memory, not numbers about one machine. Under critical kernel pressure the command is refused.
+Otherwise one heavy command always starts when no other runs (waiting would wait for nothing). Beside another one it is
+refused while the kernel reports pressure (warn: one at a time), when the free disk is under half the memory, or when the memory left after the reserved places and a tenth kept
+for the system is less than what that kind took here. Parallel hooks decide one at a time (`BEGIN IMMEDIATE`), so six
+subagents asking at once get the places there are, not six. A refusal names what runs and asks the session to wait or do
+other work; the way round is for the user to choose. Where nothing can be measured nothing is refused.
+
+The same measure holds back the wake-ups: while the kernel reports pressure or the disk is under half the memory, the
+supervisor and the round type nothing into an idle session (`machine_busy`) and look again later.
+
+```sh
+cosmos-orbit machine            # memory, pressure and disk now, what runs, the sizes learned, recent grants and refusals
+cosmos-orbit machine off|on     # the switch (built in: on), <home>/settings.json section "machine"
+ORBIT_MACHINE=off npm run build # one command anyway
+```
 
 ## When a session hits its usage limit: routes
 

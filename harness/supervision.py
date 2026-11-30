@@ -410,6 +410,9 @@ def tick(store, task_id, session, runner=None, sleep=time.sleep):
     if mode(store) != 'auto':
         runner(wake.notify_command(terminal, 'Orbit: unfinished work is waiting; automatic continuation is disabled.'))
         return 'notify_only'
+    from . import machine
+    if machine.tight(store.home):
+        return 'machine_busy'                            # memory pressure or a nearly full disk: look again later
     permitted, gap = wake.allowed(store.home, terminal['target'])
     if not permitted or gap:
         return 'throttled'
