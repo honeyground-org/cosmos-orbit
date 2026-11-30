@@ -27,6 +27,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+os.environ['ORBIT_MACHINE'] = 'off'   # the machine's room is checked with fixtures in verify_machine.py, never the host's memory here
 for name in ('ORBIT', 'COSMOS_ORBIT', 'TMUX', 'TMUX_PANE', 'CMUX_PANEL_ID', 'CMUX_SURFACE_ID', 'CMUX_WORKSPACE_ID',
              'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID'):
     os.environ.pop(name, None)               # never a real terminal: every terminal below is a fake one

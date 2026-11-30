@@ -212,6 +212,10 @@ def main(argv=None):
     supervision_cmd.add_argument('value', nargs='?', choices=('auto', 'tell'))
     patrol_cmd = sub.add_parser('patrol', help="Orbit's round: tell questions waiting for you, send idle unfinished sessions back (the dashboard runs it every minute)")
     patrol_cmd.add_argument('--once', action='store_true', help='One round now, then print what it looked at')
+    machine_cmd = sub.add_parser('machine', help="This machine's room: memory, pressure and disk now, what each heavy command "
+                                                 'took here, what runs, recent grants and refusals; on | off switches the '
+                                                 'wait before a heavy command (built in: on)')
+    machine_cmd.add_argument('value', nargs='?', choices=('on', 'off'))
     wake_cmd =sub.add_parser('wake', help='Another session sent a message: wake the receiving session (types one line when its input is empty)')
     wake_cmd.add_argument('--session', action='append', default=[], help='The receiving session ID (repeatable)')
     wake_cmd.add_argument('--surface', action='append', default=[], help='The receiving cmux surface or tmux pane (repeatable)')
@@ -656,6 +660,11 @@ def main(argv=None):
         elif args.command == 'supervision':
             from . import supervision
             result = supervision.configure(store, args.value)
+        elif args.command == 'machine':
+            from . import machine
+            if args.value:
+                machine.configure(store.home, args.value)
+            result = machine.view(store)
         elif args.command == 'patrol':
             from . import patrol
             if not args.once:

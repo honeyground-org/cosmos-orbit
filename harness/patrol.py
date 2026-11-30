@@ -16,7 +16,8 @@ The round decides from what it sees, not from that bookkeeping: the task needs w
 the Stop guard uses; a question for the user never counts), the session's last hook was IDLE_BEFORE ago or more, no
 supervisor holds it, and its screen shows an empty input line. It types only where the supervisor would: a known
 terminal (cmux, tmux), automatic continuation on (`cosmos-orbit supervision auto`), the hourly typing bound
-(wake.allowed). One idle stretch is continued at most MAX_NUDGES times; a session that does not move after that, or
+(wake.allowed), and not while the kernel reports memory pressure or the disk is nearly full (machine.tight: 'machine_busy',
+the next round looks again). One idle stretch is continued at most MAX_NUDGES times; a session that does not move after that, or
 one Orbit may not type into, is the user's to look at, and they are told once.
 
 The dashboard service runs the round in the background (`cosmos-orbit dashboard`, which the login service keeps
@@ -136,6 +137,9 @@ def nudge(store, task, session, runner=None, at=None, desktop=None):
         _tell_once(store, task, session, key, state,
                    'Orbit: task %s stopped with work left (%s): %s' % (tid, why, _left(task)), run, desktop)
         return 'gave_up' if state['sent'] >= MAX_NUDGES else 'notify_only'
+    from . import machine
+    if machine.tight(store.home):
+        return 'machine_busy'                            # memory pressure or a nearly full disk: the next round decides
     permitted, gap = wake.allowed(store.home, terminal['target'])
     if not permitted or gap:
         return 'throttled'
@@ -223,6 +227,11 @@ def run_forever(home, interval=INTERVAL, sleep=time.sleep, rounds=None):
                             outcome.startswith(('told_', 'error', 'idle_closed')):
                         print('%s patrol %s %s %s' % (time.strftime('%Y-%m-%d %H:%M:%S'), task_id, session or '-', outcome),
                               file=sys.stderr, flush=True)
+                try:                                     # what each heavy command takes here (machine.py)
+                    from . import machine
+                    machine.sample(store)
+                except Exception as error:  # noqa: BLE001 - a measurement never ends the round
+                    print('patrol machine sample failed: %r' % (error,), file=sys.stderr, flush=True)
         except RuntimeError:
             pass                                         # another process is on its round
         except Exception as error:  # noqa: BLE001 - the dashboard must keep serving whatever a round meets
