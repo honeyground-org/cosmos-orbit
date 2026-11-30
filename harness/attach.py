@@ -1670,6 +1670,11 @@ def handle(store, event, payload, host):
             # A session a route switch started: where the session it replaces was, once, task or not, any host.
             notes = [capsule_note(store, payload.get('session_id'))]
             if event == 'session-start':
+                try:  # started after an account switch: on the new account from the start (accounts.mark_seen)
+                    from .accounts import mark_seen
+                    mark_seen(store, payload.get('session_id'))
+                except Exception as error:  # noqa: BLE001 - never at the cost of the hook
+                    hook_log(store, 'account mark skipped: ' + repr(error)[:200])
                 try:  # the first session after a restart hears what the restart cut off, once (restore.py)
                     from .restore import notice
                     notes.append(notice(store, payload.get('session_id')))
@@ -1682,6 +1687,11 @@ def handle(store, event, payload, host):
                     notes.append(lead_reply(store, payload, host))
                 except Exception as error:  # noqa: BLE001 - never at the cost of the hook
                     hook_log(store, 'teammates skipped: ' + repr(error)[:200])
+                try:  # Orbit changed Claude Code's sign-in while this session was open: said once (accounts.py)
+                    from .accounts import prompt_note as account_note
+                    notes.append(account_note(store, payload, host))
+                except Exception as error:  # noqa: BLE001 - never at the cost of the hook
+                    hook_log(store, 'account note skipped: ' + repr(error)[:200])
                 try:  # subagents the usage limit stopped: resumed by their agent id on the account now in use
                     from .subagents import stopped_reply
                     notes.append(stopped_reply(store, payload, host))
@@ -2041,6 +2051,17 @@ def _handle(store, event, payload, host):
     if event == 'stop':
         if task is None:
             return None
+        from . import blocked
+        found = blocked.tools_blocked(payload.get('transcript_path'))
+        if found:
+            # Every tool call of this session is refused by the host (blocked.py): sending it back would only repeat
+            # the refused call. One message per blocked spell, then nothing; no supervisor is started for it.
+            notice = blocked.stop_notice(store, session, found)
+            if notice:
+                with store.db:
+                    store._event(task['id'], 'tools_blocked', {'session': session, 'count': found['count'],
+                                                               'since': found['since'], 'layer': 'control'})
+            return notice
         reply = _stop_reply(store, watched(task), session, payload)  # measure every stop, including the one after a block
         if (reply or {}).get('decision') != 'block':
             try:

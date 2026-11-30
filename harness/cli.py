@@ -303,6 +303,22 @@ def main(argv=None):
     route_cmd.add_argument('--from', dest='came_from', help='run: the route left, offered back once its limit resets')
     route_cmd.add_argument('--force', action='store_true', help='run: start a route past its last day anyway')
     route_cmd.add_argument('--json', action='store_true', help='list: as JSON')
+    account_cmd = sub.add_parser('account', help='list | status | add | import | switch | on | off | priority | remove | auto | '
+                                                 'threshold: your several Claude accounts, switched by changing Claude '
+                                                 "Code's own sign-in (no proxy: Code Mode and Orbit keep working); by "
+                                                 'itself at the threshold or the limit')
+    account_cmd.add_argument('action', nargs='?', default='list',
+                             choices=('list', 'status', 'add', 'import', 'switch', 'on', 'off', 'priority', 'remove',
+                                      'auto', 'threshold'))
+    account_cmd.add_argument('name', nargs='?', help='an account: its number in the list, its email, or the start of '
+                                                     'its id; auto: on|off; threshold: a percentage')
+    account_cmd.add_argument('value', nargs='?', help='priority: the number (lower is chosen first, default 100)')
+    account_cmd.add_argument('--email', help='add: fill in this address on the sign-in page')
+    account_cmd.add_argument('--teamclaude', nargs='?', const='', metavar='PATH',
+                             help="import: the OAuth accounts of a teamclaude proxy's config "
+                                  '(default ~/.config/teamclaude.json) instead of the current sign-in')
+    account_cmd.add_argument('--refresh', action='store_true', help='list: read every account\'s usage now')
+    account_cmd.add_argument('--json', action='store_true', help='list: as JSON (no tokens)')
     switch = sub.add_parser('switch')
     switch.add_argument('id')
     switch.add_argument('--provider', required=True, choices=('codex', 'claude'))
@@ -861,6 +877,71 @@ def main(argv=None):
                     print('Orbit: ' + str(error), file=sys.stderr)
                     return 2
                 return 0
+        elif args.command == 'account':
+            from . import accounts
+            try:
+                if args.action == 'list':
+                    if args.json:
+                        data = accounts.load(store)
+                        result = {'accounts': accounts.ordered(data), 'in_use': accounts.live_uuid(),
+                                  'auto': data.get('auto', True), 'threshold': data.get('threshold'),
+                                  'switches': data.get('switches') or []}
+                    else:
+                        print(accounts.list_text(store, refresh=args.refresh))
+                        return 0
+                elif args.action == 'status':
+                    print(accounts.list_text(store, refresh=args.refresh, only=args.name))
+                    return 0
+                elif args.action == 'add':
+                    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                        print('Orbit: `account add` opens a browser sign-in and waits for it: run it in a terminal you '
+                              'watch (type `! cosmos-orbit account add` in a Claude Code prompt).', file=sys.stderr)
+                        return 2
+                    entry = accounts.add_login(store, args.email)
+                    print('Orbit: added %s%s.' % (entry.get('email') or entry['uuid'],
+                                                 ' (Claude Code is signed in to it now)' if entry.get('in_use') else ''))
+                    print(accounts.list_text(store))
+                    return 0
+                elif args.action == 'import':
+                    rows = (accounts.add_teamclaude(store, args.teamclaude or None) if args.teamclaude is not None
+                            else [accounts.add_current(store)])
+                    print('Orbit: holds %s.' % (', '.join(e.get('email') or e['uuid'] for e in rows) or 'nothing new'))
+                    print(accounts.list_text(store))
+                    return 0
+                elif args.action == 'auto':
+                    if args.name not in (None, 'on', 'off'):
+                        raise SystemExit('account auto takes on or off')
+                    data = accounts.settings(store, auto=None if args.name is None else args.name == 'on')
+                    result = {'auto': data.get('auto', True), 'threshold': data.get('threshold')}
+                elif args.action == 'threshold':
+                    try:
+                        value = float(str(args.name).rstrip('%')) / 100 if args.name else None
+                    except ValueError:
+                        raise SystemExit('account threshold takes a percentage, e.g. 98')
+                    data = accounts.settings(store, threshold=value)
+                    result = {'auto': data.get('auto', True), 'threshold': data.get('threshold')}
+                elif not args.name:
+                    raise SystemExit('account %s needs an account (its number in `account list`, or its email)'
+                                     % args.action)
+                elif args.action == 'switch':
+                    print(accounts.switch_text(accounts.manual_switch(store, args.name)))
+                    return 0
+                elif args.action in ('on', 'off'):
+                    entry = accounts.change(store, args.name, disabled=args.action == 'off')
+                    result = {'account': entry.get('email') or entry['uuid'], 'disabled': entry['disabled']}
+                elif args.action == 'priority':
+                    if not (args.value or '').lstrip('-').isdigit():
+                        raise SystemExit('account priority NAME N (lower is chosen first; default 100)')
+                    entry = accounts.change(store, args.name, priority=int(args.value))
+                    result = {'account': entry.get('email') or entry['uuid'], 'priority': entry['priority']}
+                elif args.action == 'remove':
+                    entry = accounts.remove(store, args.name)
+                    result = {'removed': entry.get('email') or entry['uuid'],
+                              'note': 'Claude Code is still signed in to it; Orbit only stopped holding it'
+                              if entry.get('in_use') else ''}
+            except accounts.AccountError as error:
+                print('Orbit: ' + str(error), file=sys.stderr)
+                return 2
         elif args.command == 'switch':
             result = {'queued': store.route(args.id, args.provider, args.model)}
         elif args.command == 'handoff':

@@ -71,6 +71,16 @@ def _tell_once(store, task, session, key, state, body, runner, desktop):
     return True
 
 
+def _after_switch(store, stamp, at):
+    """Orbit signed Claude Code in to another account after this session's last hook (it stopped at the limit) and
+    every session has read the new sign-in: it is continued now, not after IDLE_BEFORE (accounts.switched_after)."""
+    try:
+        from .accounts import switched_after
+        return switched_after(store, stamp, at)
+    except Exception:  # noqa: BLE001 - the plain wait applies
+        return False
+
+
 def nudge(store, task, session, runner=None, at=None, desktop=None):
     """Send one idle session of an unfinished task back to work, or say why not (the outcome string)."""
     from . import attention, supervision, typist, wake
@@ -91,12 +101,15 @@ def nudge(store, task, session, runner=None, at=None, desktop=None):
     if supervision.answer_waits(task, session):
         return 'awaiting_answer'                         # its last answer asks the user: their reply, not a nudge
     idle = _age(phase['at'], at)
-    if idle is None or idle < IDLE_BEFORE:
+    if idle is None or (idle < IDLE_BEFORE and not _after_switch(store, phase['at'], at)):
         return 'recent'
     from .routes import session_limited
     if session_limited(store, session, task['data'].get('host') or task.get('provider'), at):
         return 'limited'                                 # stopped at a usage limit: a continuation would only fail;
         # the user was told at the stop (StopFailure) and picks a route at their next prompt
+    from .blocked import session_blocked
+    if session_blocked(store, session):
+        return 'tools_blocked'                           # the host refuses every call there (blocked.py)
     key = '%s%s:%s' % (KEY, tid, session)
     state = _state(store, key, phase['at'])
     terminal, reason = wake.resolve(store, session=session)
@@ -179,6 +192,14 @@ def sweep(store, runner=None, at=None, desktop=None):
                     results.append((task_id, row['session'], nudge(store, task, row['session'], runner, at, desktop)))
         except Exception as error:  # noqa: BLE001 - one task's trouble never ends the round for the others
             results.append((task_id, None, 'error: ' + repr(error)[:160]))
+    try:                                                 # the account in use, before it runs out (accounts.py)
+        from . import accounts
+        moved = accounts.patrol(store, at=at)
+        if moved:
+            results.append(('-', None, 'account_' + ('switched_to_%s' % (moved.get('email') or moved.get('to'))
+                                                     if moved.get('switched') else 'kept: %s' % moved.get('why'))))
+    except Exception as error:  # noqa: BLE001 - the round goes on whatever the accounts meet
+        results.append(('-', None, 'error: accounts ' + repr(error)[:160]))
     try:                                                 # sessions nobody used for days (idle_close, every 10 min)
         from . import idle_close
         for decision in idle_close.sweep(store, runner, at):

@@ -1083,6 +1083,13 @@ def on_prompt(store, payload, host, task, environ=None, at=None, terminal=None, 
         return {'decision': 'block', 'reason': note + '\n' + reason if note else reason}
     limit = dict(limit, route=on)
     record_limit(store, on, limit)
+    moved = _account_switch(store, on, limit) if state.get('account_tried') != limit['id'] else None
+    if state.get('account_tried') != limit['id']:
+        state = dict(state, account_tried=limit['id'])
+        store.preference(SESSION_KEY + session, json.dumps(state, ensure_ascii=False))
+    if moved:
+        return {'decision': 'block', 'reason': moved + ' This prompt was not sent: send the same words again in a '
+                                               'moment and they go to this session on that account.'}
     asking = asks_switch(store, text) is not None
     if not limit.get('resets_at') and state.get('blocked') == limit['id'] and not note and not asking:
         return None                       # no reset time known: shown once, then the user may simply try again
@@ -1103,10 +1110,28 @@ def on_prompt(store, payload, host, task, environ=None, at=None, terminal=None, 
     # What is held is work to carry over: not Orbit's own lines, not a pick, not the words that ask for the switch.
     held = text if text and not _orbit_line(text) and not _pick(text, picks) and not asking else state.get('held')
     state = {'offer': picks, 'at': now(), 'blocked': limit['id'], 'route': on, 'host': host,
-             'held': held, 'limit': limit, 'blocked_text': text}
+             'held': held, 'limit': limit, 'blocked_text': text, 'account_tried': limit['id']}
     store.preference(SESSION_KEY + session, json.dumps(state, ensure_ascii=False))
     reason = guidance(store, _label(store, on, host), limit, usable, unusable, at, bool(held))
     return {'decision': 'block', 'reason': note + '\n' + reason if note else reason}
+
+
+def _account_switch(store, route, limit):
+    """Claude Code's own account stopped at its limit: Orbit signs it in to another of the user's accounts that has
+    room (accounts.on_limit), which no route switch needs. The words to tell, or None when nothing was switched."""
+    if route != 'claude':
+        return None
+    try:
+        from . import accounts
+        moved = accounts.on_limit(store, limit)
+    except Exception as error:  # noqa: BLE001 - a failed switch leaves the offer as it was
+        from .attach import hook_log
+        hook_log(store, 'account switch at the limit failed: ' + repr(error)[:200])
+        return None
+    if not moved or not moved.get('switched'):
+        return None
+    return 'Orbit: the account in use stopped at its %s limit. %s' % (
+        limit.get('kind') or 'usage', accounts.switch_text(moved)[len('Orbit: '):])
 
 
 def switch_outcome(store, session, switch, error=None):
@@ -1425,6 +1450,15 @@ def on_stop_failure(store, payload, host, task, environ=None, deliver=None):
         return None
     on = current_route(host, environ)
     record_limit(store, on, limit)
+    moved = _account_switch(store, on, limit)
+    if moved:
+        if task:
+            try:
+                from .attention import deliver as default_deliver
+                (deliver or default_deliver)(store, task, moved)
+            except Exception:  # noqa: BLE001 - an announcement never breaks the hook
+                pass
+        return None
     usable, _ = choices(store, on, environ=environ)
     body = '%s %s. %s' % (
         on, 'was refused: its service asks for payment' if limit.get('paid') else 'stopped at its %s limit%s' % (

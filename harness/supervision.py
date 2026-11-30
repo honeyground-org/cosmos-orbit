@@ -376,6 +376,9 @@ def tick(store, task_id, session, runner=None, sleep=time.sleep):
         return 'reviewing'
     if not needs_work(task):
         return 'no_work'
+    from .blocked import session_blocked
+    if session_blocked(store, session):
+        return 'tools_blocked'                           # every call there is refused: a continuation only repeats it
     if answer_waits(task, session):
         # The last answer asks the user: their reply decides. Nothing is typed over it, neither the continuation line
         # (measured in a real session: typed twice over "… 추가할까요?") nor a handoff, whose reply carries it.
