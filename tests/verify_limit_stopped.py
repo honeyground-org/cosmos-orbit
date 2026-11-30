@@ -19,6 +19,8 @@ tried the names, or started new agents with handoff notes. Replayed here through
     list; after /login the same prompt goes on and carries it
   ④ silent: Codex, a subagent's own payload, a folder where Orbit is off, a session with no stopped subagent
   ⑤ shown and recorded: `context subagents --session` lists them; the task records subagents_stopped_told
+  ⑥ the line Orbit types itself: after the reset, patrol's continuation line (RESUME_LINE) carries the list as well,
+    beside its own note that Orbit sent it; not in a session with no stopped subagent
 
 Nothing starts a model or touches the live Orbit home or host settings: the store and the Claude Code folder are
 temporary.
@@ -261,6 +263,30 @@ def shown(base, store):
           bool(told) and all(a.get('agent_id') and a.get('stopped') for a in told[0].get('agents') or []), told[:1])
 
 
+def after_reset(base, store):
+    print('⑥ the line Orbit types itself (patrol, after the reset) carries the list too')
+    from harness.supervision import RESUME_LINE
+    pay = session(base, store, 'S5')
+    mate = 'adocs-abcdefabcdefabcd'
+    agent(pay, mate, [asked(NOW - 900, mate), limit_line(NOW - 800, mate)], name='docs')
+    write(pay['transcript_path'], [answer(NOW - 860), limit_line(NOW - 790, resets=NOW - 60)], mode='a')
+    went = prompt(store, pay, RESUME_LINE)
+    context = ((went or {}).get('hookSpecificOutput') or {}).get('additionalContext') or ''
+    text = note(went)
+    check('the reset passed: the line Orbit typed goes on (not blocked with the routes)',
+          not (went or {}).get('decision'), (went or {}).get('reason'))
+    check("it says the continuation came from Orbit, not the user", 'This continuation was sent by Orbit' in context,
+          context[:300])
+    check('and it lists the stopped teammate with the SendMessage call by its agent id',
+          ('agentId ' + mate) in text and 'SendMessage({to: "<its agentId>"' in text, text or context[:300])
+    plain = session(base, store, 'S6')
+    write(plain['transcript_path'], [answer(NOW - 860), limit_line(NOW - 790, resets=NOW - 60)], mode='a')
+    alone = prompt(store, plain, RESUME_LINE)
+    check('control: the same line in a session with no stopped subagent carries no list',
+          'This continuation was sent by Orbit' in json.dumps(alone or {}) and HEAD not in json.dumps(alone or {}),
+          alone)
+
+
 def main():
     base = Path(tempfile.mkdtemp(prefix='orbit-limit-stopped-'))
     try:
@@ -270,6 +296,7 @@ def main():
         with_routes(base, store)
         silent(base, store, pay)
         shown(base, store)
+        after_reset(base, store)
         store.close()
     finally:
         shutil.rmtree(base, ignore_errors=True)

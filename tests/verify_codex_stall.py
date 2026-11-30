@@ -859,6 +859,75 @@ def run(base, store, engine):
     check("…control: Claude Code's notice says that job completed before another session wrote: verified",
           others(task), seen(task))
 
+    print('⑤b a folder several sessions share (measured 2026-11-30: three passing reviews of one task sent back)')
+    helpers = ("const O = '/usr/local/bin/cosmos-orbit';\n"
+               "const hs = await Promise.all(['sessions', 'wake'].map(c => $`${O} ${c} --help`.nothrow().text()"
+               ".then(t => [c, t])));\nhs")
+    task = timeline('S-Y1', 'Build the Rust export and make it robust',
+                    [('pause', gap), ('write', other('notes-y1.md'))],
+                    before=[('repl', 'y1', helpers), ('dispatched', 'y1', 21), ('settled', 21)])
+    check('incident 2026-11-30 05:31Z: a script ended before the claim, its .then inside an awaited Promise.all, '
+          'another session writes during the review: verified (was: held running "until now", its own change)',
+          others(task), seen(task))
+    left = "const b = $`make`.nothrow().then(r => log(r.exitCode));\n'started'"
+    task = timeline('S-Y2', 'Build the Zig export and make it robust',
+                    [('pause', gap), ('write', dist('dist-y2'))],
+                    before=[('repl', 'y2', left), ('dispatched', 'y2', 22), ('settled', 22)])
+    check('control: a script ended before the claim and left make running with a .then it does not await: '
+          'dist-y2 written during the review is its own change', own(task), seen(task))
+    shared = root / '.orbit-evidence'
+
+    def evidence(task_id, name='notes.md'):
+        def write():
+            (shared / task_id).mkdir(parents=True, exist_ok=True)
+            (shared / task_id / name).write_text('evidence\n')
+        return write
+    claim_then_poll = ("await write('.orbit-evidence/T-y3/d7_check.py', 'print(1)');\n"
+                       "await $`python3 .orbit-evidence/T-y3/d7_check.py`;\n"
+                       "await $`cosmos-orbit claim S-Y3 --summary 'evidence in .orbit-evidence/T-y3'`;\n"
+                       "for (let i = 0; i < 30; i++) {\n  const s = await $`cosmos-orbit status S-Y3`.nothrow();\n"
+                       "  if (!/checking|verifying/.test(s.stdout)) break;\n  await sleep(10000);\n}")
+    task = timeline('S-Y3', 'Build the Julia export and make it robust',
+                    [('pause', gap), ('write', evidence('T-other'))],
+                    before=[('repl', 'y3', claim_then_poll), ('dispatched', 'y3', 23)])
+    check('incident 2026-11-30 03:16Z: the claim script names its own evidence under the shared .orbit-evidence and '
+          'still polls for the verdict; another task writes .orbit-evidence/T-other/notes.md: verified (was: "named" '
+          'by the shared top folder, and the whole script, writes before its claim included, held to the review)',
+          others(task), seen(task))
+    task = timeline('S-Y4', 'Build the Nim export and make it robust',
+                    [('pause', gap), ('write', evidence('T-y4', 'd2.log'))],
+                    before=[('repl', 'y4', "await $`cosmos-orbit claim S-Y4`;\nawait $`ls .orbit-evidence/T-y4/`;"),
+                            ('dispatched', 'y4', 24)])
+    check("control: after its claim the script only lists the moved file's own folder (.orbit-evidence/T-y4/): "
+          "a read moves nothing, verified", others(task), seen(task))
+    task = timeline('S-Y5', 'Build the Crystal export and make it robust',
+                    [('pause', gap), ('write', dist('dist-y5'))],
+                    before=[('repl', 'y5', "await $`cosmos-orbit claim S-Y5`;\nawait $`make`;"),
+                            ('dispatched', 'y5', 25)])
+    check('control: the claim script runs make after its claim and dist-y5 is written during the review: its own '
+          'change', own(task), seen(task))
+    task = timeline('S-Y6', 'Build the D export and make it robust',
+                    [('repl', 'y6', "await $`rm -f .orbit-evidence/T-y6/old.log && make -C .orbit-evidence/T-y6`"),
+                     ('dispatched', 'y6', 26), ('write', evidence('T-y6', 'new.log'))])
+    check('control: a script that may write names .orbit-evidence/T-y6 and T-y6/new.log moves: its own change',
+          own(task), seen(task))
+    from harness import attribution
+    table = [(helpers, False), (left, True), ("await x;\n$`make`.then(r => log(r))", True),
+             ("await Promise.all(xs.map(async x => { await a(x); $`make ${x}`.then(r => log(r)); }))", True),
+             ("await Promise.all(xs.map(async x => { const r = await a(x); return $`make ${x}`.then(r => r); }))", False),
+             ("const r = await $`make`\n  .nothrow()\n  .then(r => r.exitCode)", False),
+             ("(await getP()).then(t => t)", True), ("const p = $`make`.then(r => r);\nawait p;", True)]
+    wrong = [(code, want) for code, want in table if attribution.repl_leaves_work(code) != want]
+    check('a .then the script awaits ended with it; one it does not await may run on (%d scripts)' % len(table),
+          not wrong, wrong)
+    cuts = [(claim_then_poll, True), ("for (const t of ts) { await $`cosmos-orbit claim ${t}`; await $`make`; }", None),
+            ("await $`cosmos-orbit claim A`; await $`cosmos-orbit claim B`;", None), ("await $`make`;", None)]
+    wrong = [(code, want, attribution.repl_after_claim(code)) for code, want in cuts
+             if (attribution.repl_after_claim(code) is None) != (want is None)
+             or (want and 'cosmos-orbit status' not in attribution.repl_after_claim(code))]
+    check('the part of a script after its claim: one top-level claim only (in a loop, twice, or none: the whole script)',
+          not wrong, wrong)
+
     own_log = base / 'S-P3.jsonl'
     append(own_log, {'timestamp': stamp(-30), 'type': 'session_meta', 'payload': {'id': 'S-P3'}})
     tid = claimed(store, root, 'S-P3', 'Build the Fortran export and make it robust')
