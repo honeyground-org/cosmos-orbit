@@ -20,6 +20,19 @@ with controls.
    through the real SessionEnd hook: ended before this boot it is cut off and counted in the notice, ended since it is
    closed; controls: /exit (`prompt_input_exit`) is not listed, a signal-ended session resumed later is listed once,
    the pane lookup that wakes sessions does not see a signal-ended one, and its row is dropped after 30 days
+⑩ this pane's own (2026-12-02: after a forced restart, four panes and no way to tell which session each had run): a
+   fresh session started in a pane the restart cut a session off in is told that session first, through the real
+   SessionStart and prompt hooks (at its start and once at its first prompt), with the command that takes it up, and
+   a closed task that only reads alike is not suggested then; controls: a pane where nothing was cut off, a pane a
+   session has run in since the boot, the user chose to start afresh (ORBIT_TAKE_UP=declined), a resumed session (at
+   its start and at its prompt), the suggestion still made in a pane with nothing cut off
+⑪ `cosmos-orbit here` (text, --json, --shell, exit 1 when none; controls: another pane, another host) and
+   `shell-init` (zsh and bash parse it; --install writes one block, keeps the old file, --uninstall takes it out);
+   the shell function in a real pty with a fake claude and codex: yes (y, or Enter) resumes the session in the folder
+   it started in, no starts afresh with ORBIT_TAKE_UP=declined, Korean or English by the locale; controls: a prompt,
+   -p, a pane with nothing cut off, ORBIT_TAKE_UP=off and no terminal on stdin go straight to the CLI
+⑫ the two-line ask typed into four panes on 2026-12-02 ("컴퓨터가 비정상 종료가 되었어." / "세션 리스트를 보여줘.") is
+   answered with the list through the real prompt hook; control: four lines are not an ask
 """
 import datetime
 import json
@@ -101,6 +114,277 @@ def pane(store, session, target):
 
 def rows(found):
     return {r['session']: r for r in found['sessions']}
+
+
+def context_of(reply):
+    return ((reply or {}).get('hookSpecificOutput') or {}).get('additionalContext') or ''
+
+
+HERE = '[orbit] CUT OFF HERE BY THE RESTART'
+
+
+def check_here(base, started, moved):
+    """⑩ through the real hooks: the session the restart cut off in this pane, told to the new session there."""
+    from harness import lifecycle
+    other = make_repo(base, 'other10')
+    sugg = make_repo(base, 'sugg10')
+    store = Store(base / 'home10')
+    for root in (moved, other, sugg):
+        attach.set_switch(store, 'on', root)
+
+    def hook(event, session, target, cwd=moved, host='claude', **payload):
+        saved = attach._pane
+        attach._pane = lambda: {'kind': 'cmux', 'cli': '/fake/cmux', 'target': target}
+        try:
+            return attach.handle(store, event, dict(payload, cwd=str(cwd), session_id=session), host) or {}
+        finally:
+            attach._pane = saved
+
+    for name, target, cwd, words, when in (
+            ('CUT', 'PANE-R', moved, 'Ship the PDF app to the stores with the new export', BOOT - 2000),
+            ('CUTZ', 'PANE-Z', moved, None, BOOT - 1500),
+            ('CUTD', 'PANE-D', moved, None, BOOT - 1200),
+            ('CUTS', 'PANE-S', other, 'Port the parser to the new grammar', BOOT - 1000)):
+        hook('session-start', name, target, cwd=cwd, source='startup')
+        if words:
+            hook('prompt', name, target, cwd=cwd, prompt=words)
+        at(store, name, when)
+    real_boot = restore.boot_time
+    restore.boot_time = lambda: BOOT
+    try:
+        start = context_of(hook('session-start', 'NEW', 'PANE-R', source='startup'))
+        check('⑩ a fresh session in the pane is told the session the restart cut off there, with its command',
+              HERE in start and 'claude --resume CUT' in start and 'Ship the PDF app' in start, start[:500])
+        check('⑩ … first: above the notice of what the restart cut off everywhere',
+              HERE in start and '[orbit] The restart at' in start
+              and start.index(HERE) < start.index('[orbit] The restart at'), start[:600])
+        first = context_of(hook('prompt', 'NEW', 'PANE-R', prompt='what were we doing here'))
+        check('⑩ … and once more at its first prompt', HERE in first and 'claude --resume CUT' in first, first[:400])
+        second = context_of(hook('prompt', 'NEW', 'PANE-R', prompt='ok and then what'))
+        check('⑩ … not at the prompts after it', HERE not in second, second[:300])
+        check('⑩ control: a pane where nothing was cut off is not told',
+              HERE not in context_of(hook('session-start', 'NEWQ', 'PANE-Q', source='startup')))
+        again = context_of(hook('session-start', 'NEW2', 'PANE-R', source='startup'))
+        check('⑩ control: a session has run in the pane since the boot: the pane moved on', HERE not in again, again[:300])
+        hook('session-end', 'NEW', 'PANE-R', reason='clear')          # its row goes (§wake.note)
+        hook('session-end', 'NEW2', 'PANE-R', reason='prompt_input_exit')
+        gone = context_of(hook('session-start', 'NEW3', 'PANE-R', source='startup'))
+        gone += context_of(hook('prompt', 'NEW3', 'PANE-R', prompt='something new'))
+        check('⑩ control: … even after the sessions since the boot ended with /clear and /exit (no row left)',
+              HERE not in gone, gone[:300])
+        os.environ[restore.TAKE_UP_ENV] = 'declined'
+        try:
+            told = context_of(hook('session-start', 'NEWD', 'PANE-D', source='startup'))
+            told += context_of(hook('prompt', 'NEWD', 'PANE-D', prompt='start something new'))
+        finally:
+            os.environ.pop(restore.TAKE_UP_ENV, None)
+        check('⑩ control: the user said no and started afresh: not told', HERE not in told, told[:300])
+        resumed = context_of(hook('session-start', 'OTHER-OLD', 'PANE-Z', source='resume'))
+        resumed += context_of(hook('prompt', 'OTHER-OLD', 'PANE-Z', prompt='continue with the old one'))
+        check('⑩ control: a session resumed in the pane was chosen: not told, at its start nor at its prompt',
+              HERE not in resumed, resumed[:300])
+        # The closed-task suggestion: made in a pane with nothing cut off, not in one the restart cut a session off in.
+        hook('session-start', 'OLDT', 'PANE-OLD', cwd=sugg, source='startup')
+        hook('prompt', 'OLDT', 'PANE-OLD', cwd=sugg, prompt='Refactor the billing export module for the invoices')
+        later = (datetime.datetime.now(datetime.timezone.utc)           # closed for being idle, as the sweep would
+                 + datetime.timedelta(seconds=lifecycle.IDLE_SECONDS + 600))
+        lifecycle.close(store, store.session_task('OLDT')['task_id'], at=later)
+        hook('session-start', 'NEWC', 'PANE-C', cwd=sugg, source='startup')
+        plain = context_of(hook('prompt', 'NEWC', 'PANE-C', cwd=sugg,
+                                prompt='Refactor the billing export module for the invoices again'))
+        check('⑩ control: in a pane with nothing cut off, the closed task that reads alike is suggested',
+              'CLOSED EARLIER HERE' in plain and HERE not in plain, plain[-400:])
+        lifecycle.close(store, store.session_task('NEWC')['task_id'], at=later)
+        hook('session-start', 'NEWS', 'PANE-S', cwd=sugg, source='startup')
+        cut = context_of(hook('prompt', 'NEWS', 'PANE-S', cwd=sugg,
+                              prompt='Refactor the billing export module for the invoices again'))
+        check('⑩ in a pane the restart cut a session off in: that session, not the closed task that reads alike',
+              HERE in cut and 'claude --resume CUTS' in cut and 'CLOSED EARLIER HERE' not in cut, cut[-500:])
+    finally:
+        restore.boot_time = real_boot
+        os.environ.pop(restore.TAKE_UP_ENV, None)
+        store.close()
+
+
+FAKE_HOST = '''#!/usr/bin/env python3
+import json, os, sys
+with open(os.environ['FAKE_OUT'], 'a', encoding='utf-8') as out:
+    out.write(json.dumps({'name': os.path.basename(sys.argv[0]), 'argv': sys.argv[1:], 'cwd': os.getcwd(),
+                          'take_up': os.environ.get('ORBIT_TAKE_UP')}) + '\\n')
+'''
+
+
+def check_shell(base, started, moved):
+    """⑪ the command line and the shell function, in a real pty, against a fake claude and codex."""
+    import pty
+    import select
+    boot = restore.boot_time()
+    if not boot:
+        check('⑪ this boot can be read', False, 'boot_time() is None')
+        return
+    home = base / 'home11'
+    store = Store(home)
+    attach.set_switch(store, 'on', moved)
+    user = Path(os.environ['HOME'])
+    tr = claude_transcript(user / '.claude' / 'projects' / '-launch' / 'PREV.jsonl', str(started), str(moved),
+                           'ship the PDF app to the stores')
+    rollout = codex_rollout(user / '.codex' / 'sessions' / '2026' / '12' / '01' / 'rollout-2026-12-01T10-00-00-PREVX.jsonl',
+                            str(started), 'port the parser to the new grammar')
+    saved = attach._pane
+    try:
+        for name, target, host, path in (('PREV', 'PANE-P', 'claude', tr), ('PREVX', 'PANE-X', 'codex', rollout)):
+            attach._pane = lambda target=target: {'kind': 'cmux', 'cli': '/fake/cmux', 'target': target}
+            attach.handle(store, 'session-start', {'cwd': str(moved), 'session_id': name, 'source': 'startup',
+                                                   'transcript_path': path}, host)
+    finally:
+        attach._pane = saved
+    at(store, 'PREV', boot - 600, tr)                     # worked ten minutes before this machine's real boot
+    at(store, 'PREVX', boot - 500, rollout)
+    store.close()
+
+    tools = base / 'bin11'
+    tools.mkdir()
+    for name in ('claude', 'codex'):
+        (tools / name).write_text(FAKE_HOST, encoding='utf-8')
+    (tools / 'cmux').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+    (tools / 'cosmos-orbit').write_text('#!/bin/sh\nexec %s %s "$@"\n' % (sys.executable, ROOT / 'bin' / 'cosmos-orbit'),
+                                        encoding='utf-8')
+    for item in tools.iterdir():
+        item.chmod(0o755)
+    base_env = {k: v for k, v in os.environ.items() if not k.startswith(('LC_', 'ORBIT'))}
+    base_env.update(HARNESS_HOME=str(home), PATH=str(tools) + os.pathsep + os.environ.get('PATH', ''),
+                    CMUX_BUNDLED_CLI_PATH=str(tools / 'cmux'), LANG='ko_KR.UTF-8')
+    orbit = [sys.executable, str(ROOT / 'bin' / 'cosmos-orbit'), '--home', str(home)]
+
+    def cli(*args, **env):
+        return subprocess.run(orbit + list(args), capture_output=True, text=True, env=dict(base_env, **env))
+
+    out = cli('here', '--pane', 'PANE-P', '--json')
+    try:
+        found = (json.loads(out.stdout) or {}).get('session') or {}
+    except ValueError:
+        found = {}
+    check('⑪ here --json: the session the restart cut off in that pane, with its command', out.returncode == 0
+          and found.get('session') == 'PREV' and found.get('resume') == 'cd %s && claude --resume PREV' % started,
+          out.stdout[:300] + out.stderr[-300:])
+    out = cli('here', CMUX_PANEL_ID='PANE-P')
+    check('⑪ here (text) in the pane it runs in', out.returncode == 0 and 'claude --resume PREV' in out.stdout
+          and 'ship the PDF app' in out.stdout, out.stdout[:300] + out.stderr[-300:])
+    out = cli('here', '--pane', 'PANE-P', '--shell')
+    said = out.stdout.splitlines()
+    check('⑪ here --shell: session, folder, what it was doing, the question (Korean locale)', out.returncode == 0
+          and said[:2] == ['PREV', str(started)] and 'ship the PDF app' in said[2] and said[3] == '이어서 열까요? [Y/n]', said)
+    check('⑪ control: a pane where nothing was cut off: exit 1, nothing printed for the shell',
+          cli('here', '--pane', 'PANE-NONE', '--shell').returncode == 1 and
+          not cli('here', '--pane', 'PANE-NONE', '--shell').stdout.strip())
+    check('⑪ control: --host codex in a pane whose cut-off session is Claude Code: exit 1',
+          cli('here', '--pane', 'PANE-P', '--host', 'codex').returncode == 1)
+    check('⑪ control: not in a pane: exit 1', cli('here').returncode == 1)
+
+    script = cli('shell-init').stdout
+    path = base / 'take-up.sh'
+    path.write_text(script, encoding='utf-8')
+    parsed = [subprocess.run([shell, '-n', str(path)], capture_output=True, text=True) for shell in ('zsh', 'bash')]
+    check('⑪ shell-init prints a function zsh and bash both parse', 'function claude' in script and
+          all(p.returncode == 0 for p in parsed), [p.stderr for p in parsed])
+    rc_home = base / 'rc-home'
+    rc_home.mkdir()
+    (rc_home / '.zshrc').write_text('export KEEP=1\n', encoding='utf-8')
+    first = cli('shell-init', 'zsh', '--install', HOME=str(rc_home))
+    second = cli('shell-init', 'zsh', '--install', HOME=str(rc_home))
+    rc = (rc_home / '.zshrc').read_text(encoding='utf-8')
+    kept = list(rc_home.glob('.zshrc.bak-orbit-*'))
+    check('⑪ --install: one sourcing block, the old content kept, the old file beside it, a second install changes '
+          'nothing', first.returncode == 0 and second.returncode == 0 and rc.count(restore.RC_BEGIN) == 1
+          and rc.startswith('export KEEP=1\n') and len(kept) == 1 and '"changed": false' in second.stdout
+          and (home / 'shell' / restore.SHELL_FILE).read_text(encoding='utf-8') == restore.SHELL_SCRIPT,
+          (first.stdout + first.stderr)[-300:] + rc)
+    cli('shell-init', 'zsh', '--uninstall', HOME=str(rc_home))
+    check('⑪ --uninstall takes the block out and leaves the rest',
+          (rc_home / '.zshrc').read_text(encoding='utf-8') == 'export KEEP=1\n',
+          (rc_home / '.zshrc').read_text(encoding='utf-8'))
+
+    record = base / 'fake-hosts.jsonl'
+
+    def typed(line, answer=None, shell='zsh', tty=True, **env):
+        """Runs \`line\` in a shell with the function sourced; answers the question when it is asked."""
+        if record.exists():
+            record.unlink()
+        environment = dict(base_env, FAKE_OUT=str(record), CMUX_PANEL_ID='PANE-P')
+        environment.update(env)
+        argv = ([shell, '-f'] if shell == 'zsh' else [shell, '--noprofile', '--norc']) + ['-c', '. %s; %s' % (path, line)]
+        shown = b''
+        if not tty:
+            done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, env=environment, cwd=str(base),
+                                  timeout=60)
+            shown = done.stdout
+        else:
+            master, slave = pty.openpty()
+            proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave, env=environment, cwd=str(base))
+            os.close(slave)
+            sent = False
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                ready, _, _ = select.select([master], [], [], 0.2)
+                if ready:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    shown += chunk
+                    if answer is not None and not sent and b'[Y/n]' in shown:
+                        os.write(master, answer.encode('utf-8') + b'\r')
+                        sent = True
+                elif proc.poll() is not None:
+                    break
+            proc.wait(timeout=10)
+            os.close(master)
+        calls = [json.loads(x) for x in record.read_text(encoding='utf-8').splitlines()] if record.exists() else []
+        return shown.decode('utf-8', 'replace'), calls
+
+    where = os.path.realpath(str(started))
+    shown, calls = typed('claude', 'y')
+    check('⑪ \`claude\` in the pane asks, in Korean, what it was doing', '이어서 열까요? [Y/n]' in shown
+          and 'ship the PDF app' in shown, shown[-400:])
+    check('⑪ … yes resumes that session in the folder it started in', [(c['name'], c['argv'], c['cwd']) for c in calls]
+          == [('claude', ['--resume', 'PREV'], where)], calls)
+    shown, calls = typed('claude --dangerously-skip-permissions', '')
+    check('⑪ … Enter is yes, and the flags go along', [(c['argv'], c['cwd']) for c in calls]
+          == [(['--resume', 'PREV', '--dangerously-skip-permissions'], where)], (calls, shown[-300:]))
+    shown, calls = typed('claude', 'n')
+    check('⑪ … no starts afresh here, and says so to the hooks (ORBIT_TAKE_UP=declined)',
+          [(c['argv'], c['take_up'], c['cwd']) for c in calls] == [([], 'declined', os.path.realpath(str(base)))], calls)
+    shown, calls = typed('claude', 'y', shell='bash', LANG='en_US.UTF-8')
+    check('⑪ bash, English locale: asked in English, yes resumes', 'Take it up again? [Y/n]' in shown
+          and [c['argv'] for c in calls] == [['--resume', 'PREV']], (calls, shown[-300:]))
+    shown, calls = typed('codex', 'y', CMUX_PANEL_ID='PANE-X')
+    check('⑪ \`codex\` in its pane: codex resume, in the folder it started in',
+          [(c['name'], c['argv'], c['cwd']) for c in calls] == [('codex', ['resume', 'PREVX'], where)], (calls, shown[-300:]))
+    for line, env, why in (('claude -p hi', {}, 'a -p run'), ('claude "fix the login"', {}, 'a prompt'),
+                           ('claude', {'CMUX_PANEL_ID': 'PANE-NONE'}, 'a pane where nothing was cut off'),
+                           ('claude', {'ORBIT_TAKE_UP': 'off'}, 'ORBIT_TAKE_UP=off')):
+        shown, calls = typed(line, 'y', **env)
+        check('⑪ control: %s goes straight to the CLI' % why, '[Y/n]' not in shown and len(calls) == 1
+              and '--resume' not in calls[0]['argv'], (calls, shown[-300:]))
+    shown, calls = typed('claude', tty=False)
+    check('⑪ control: no terminal on stdin goes straight to the CLI', '[Y/n]' not in shown and len(calls) == 1
+          and calls[0]['argv'] == [], (calls, shown[-300:]))
+    # The user started afresh in the pane and ended that session with /exit: its row is gone, the pane has moved on.
+    store = Store(home)
+    saved = attach._pane
+    attach._pane = lambda: {'kind': 'cmux', 'cli': '/fake/cmux', 'target': 'PANE-P'}
+    try:
+        for event, extra in (('session-start', {'source': 'startup'}), ('session-end', {'reason': 'prompt_input_exit'})):
+            attach.handle(store, event, dict(extra, cwd=str(moved), session_id='FRESH'), 'claude')
+    finally:
+        attach._pane = saved
+        store.close()
+    shown, calls = typed('claude', 'y')
+    check('⑪ control: a session started in the pane since the restart (ended with /exit): no question',
+          '[Y/n]' not in shown and [c['argv'] for c in calls] == [[]] and cli('here', '--pane', 'PANE-P').returncode == 1,
+          (calls, shown[-300:]))
 
 
 def main():
@@ -388,6 +672,24 @@ def main():
         kept = []
     check('⑨ a signal-ended row is dropped after 30 days', 'OLD' not in kept and 'SIG' in kept and 'LATER' in kept, kept)
     store9.close()
+
+    check_here(base, started, moved)
+    check_shell(base, started, moved)
+
+    # ⑫ the two-line ask of 2026-12-02, through the real prompt hook
+    two = '컴퓨터가 비정상 종료가 되었어.\n세션 리스트를 보여줘.'
+    check('⑫ two lines: still an ask', restore.asks(two))
+    check('⑫ control: four lines are not an ask', not restore.asks('a\nb\nc\n세션 리스트를 보여줘.'))
+    saved = (restore.live, restore.boot_time, restore._terminal)
+    try:
+        restore.live = lambda environments=None: running
+        restore.boot_time = lambda: BOOT
+        restore._terminal = lambda: None
+        reply = hook('prompt', 'TWO', prompt=two) or {}
+        check('⑫ … answered with the list, and no turn runs', reply.get('decision') == 'block'
+              and '재부팅으로 끊긴 세션' in (reply.get('reason') or ''), reply)
+    finally:
+        restore.live, restore.boot_time, restore._terminal = saved
 
     store.close()
     print('\n' + ('FAIL ' + ', '.join(FAILED) if FAILED else 'PASS') + ' · ' + str(base))

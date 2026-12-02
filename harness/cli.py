@@ -77,6 +77,20 @@ def main(argv=None):
                               'and why the others stay (nothing is closed)')
     sessions_cmd.add_argument('--keep', metavar='SESSION', help='Never close this session for being idle')
     sessions_cmd.add_argument('--unkeep', metavar='SESSION', help='Let the idle close consider this session again')
+    here_cmd = sub.add_parser('here', help='After a restart: the session the restart cut off in this terminal pane '
+                                            '(cmux, tmux) and the command that takes it up there; exit 1 when none')
+    here_cmd.add_argument('--host', choices=('claude', 'codex'), help='Only a session of this host')
+    here_cmd.add_argument('--pane', help='Look up this pane (default: the one this runs in)')
+    here_cmd.add_argument('--json', action='store_true')
+    here_cmd.add_argument('--shell', action='store_true', help='Four lines for the shell function: session, folder, '
+                          'what it was doing, the question')
+    shell_cmd = sub.add_parser('shell-init', help="Print the shell function that makes `claude` / `codex` ask to take up "
+                                                  "the session the restart cut off in the pane; --install adds it to "
+                                                  "the shell's startup file")
+    shell_cmd.add_argument('shell', nargs='?', choices=('zsh', 'bash'))
+    shell_cmd.add_argument('--install', action='store_true', help='Write it under the Orbit home and source it from '
+                           '~/.zshrc or ~/.bashrc (the old file is kept beside it)')
+    shell_cmd.add_argument('--uninstall', action='store_true', help='Remove that block from the startup file')
     continue_cmd = sub.add_parser('continue', help='Take a closed (or verified) task back: this session works on it again, '
                                                     'or, from a plain shell, the next new session in its folder')
     continue_cmd.add_argument('id')
@@ -830,6 +844,27 @@ def main(argv=None):
                 print(restore.text(found))
                 return 0
             result = found
+        elif args.command == 'here':
+            from . import restore
+            from .typist import detect
+            pane = args.pane or (detect() or {}).get('target')
+            here = os.environ.get('CLAUDE_CODE_SESSION_ID') or os.environ.get('CODEX_THREAD_ID') or None
+            row = restore.cut_here(store, pane, host=args.host, session=here) if pane else None
+            if args.shell:
+                if row:
+                    print(restore.shell_lines(row, restore.korean_locale()))
+            elif args.json:
+                print(json.dumps({'pane': pane, 'session': row}, ensure_ascii=False, indent=2))
+            else:
+                print(restore.here_text(row, pane))
+            return 0 if row else 1
+        elif args.command == 'shell-init':
+            from . import restore
+            if args.install or args.uninstall:
+                result = (restore.install_shell if args.install else restore.uninstall_shell)(store, args.shell)
+            else:
+                print(restore.SHELL_SCRIPT, end='')
+                return 0
         elif args.command == 'continue':
             from .attach import _pane
             from .lifecycle import reopen

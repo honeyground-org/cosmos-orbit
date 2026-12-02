@@ -101,6 +101,12 @@ GROUPS = [
          '(claude --resume ID · codex resume ID). The first session after a restart is told once. Or ask in words in any '
          'session ("세션 목록 보여줘", "show my sessions"): the list comes numbered, and a number reopens that session in '
          'a new cmux tab or tmux window (an open one: its tab comes forward).'),
+        ('cosmos-orbit here [--host claude|codex] [--pane PANE] [--json]   ·   cosmos-orbit shell-init [zsh|bash] [--install | --uninstall]',
+         'After a restart, in one terminal pane: the session the restart cut off there and the command that takes it up '
+         '(exit 1 when there is none, or once another session has started in the pane since). shell-init --install '
+         'makes a plain `claude` or `codex` typed in such a pane ask first whether to take that session up: yes resumes '
+         'it in the folder it started in, no starts afresh. A new session started there is told about it first, at its '
+         'start and its first prompt, in place of a closed task that only reads alike. ORBIT_TAKE_UP=off: no question.'),
         ('cosmos-orbit verify TASK_ID', 'Recheck a claimed result now: fixed checks plus one independent review. Missing evidence is not completion.'),
         ('cosmos-orbit lessons', 'Corrections repeated across tasks: candidates for a guard rule, counted from the ledger.'),
         ('cosmos-orbit evolve   ·   cosmos-orbit evolve --reset-learned', 'What this installation learned locally from the executor\'s decisions (never in the code), or forget it.'),

@@ -1669,6 +1669,11 @@ def handle(store, event, payload, host):
             from .routes import capsule_note, prompt_note
             # A session a route switch started: where the session it replaces was, once, task or not, any host.
             notes = [capsule_note(store, payload.get('session_id'))]
+            try:  # a fresh session in a pane the restart cut a session off in: that one first, and how to take it up
+                from .restore import here_note   # (at a fresh start and once at the first prompt; restore.py)
+                notes.insert(0, here_note(store, payload.get('session_id'), event, payload.get('source')))
+            except Exception as error:  # noqa: BLE001 - never at the cost of the hook
+                hook_log(store, 'restore here note skipped: ' + repr(error)[:200])
             if event == 'session-start':
                 try:  # started after an account switch: on the new account from the start (accounts.mark_seen)
                     from .accounts import mark_seen
@@ -1734,6 +1739,16 @@ def handle(store, event, payload, host):
         frames = [f for f in traceback.extract_tb(error.__traceback__) if os.sep + 'harness' + os.sep in f.filename]
         where = (' at %s:%s' % (Path(frames[-1].filename).name, frames[-1].name)) if frames else ''
         hook_log(store, event + ' error: ' + repr(error)[:300] + where)
+        return None
+
+
+def _restart_cut(store, session):
+    """The session the restart cut off in this session's pane (restore.cut_for), or None; never at the cost of the hook."""
+    try:
+        from .restore import cut_for
+        return cut_for(store, session)
+    except Exception as error:  # noqa: BLE001
+        hook_log(store, 'restore cut lookup skipped: ' + repr(error)[:200])
         return None
 
 
@@ -2026,7 +2041,9 @@ def _handle(store, event, payload, host):
             task = create(store, root, text[:24000], host, session, draft=kind == 'unsure',
                           context=recent_prompts(payload.get('transcript_path'), text))
             from .lifecycle import suggestion, suggestion_line
-            similar = suggestion(store, root, session, text, exclude=task['id'])
+            # The session the restart cut off in this pane is told instead (restore.here_note): a closed task that
+            # only reads alike would point the user away from it.
+            similar = None if _restart_cut(store, session) else suggestion(store, root, session, text, exclude=task['id'])
             suggested = suggestion_line(similar, session, orbit_command(store)) if similar else None
         elif not reopened:
             try:

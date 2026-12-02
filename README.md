@@ -341,6 +341,32 @@ that picks it up, elsewhere the next session you start there does. Anything else
 words sent again, goes to the session as usual. A request for work that mentions sessions ("세션 목록 기능 만들어줘")
 or words about this very session ("이 세션에서 이어서 해줘") are not taken for the question. In a reopened session, say "이어서 해줘" (continue) to go on with its work.
 
+#### In the pane it was cut off in
+
+cmux brings every pane back after a restart (under its old ID; tmux numbers its panes from `%0` again) but leaves the
+agents in them idle, and typing `claude` there starts a new session, so the one the restart cut off in that pane could
+only be found again in the list of every session (2026-12-02: after a forced restart, four panes and no way to tell
+which session each had run). Orbit now answers for one pane, the first time something starts there after the restart:
+
+```sh
+cosmos-orbit here [--host claude|codex] [--json]   # the session the restart cut off in this pane, and its command
+cosmos-orbit shell-init --install                  # `claude` / `codex` in such a pane ask first (zsh or bash)
+```
+
+```
+$ claude
+Orbit: 재부팅 전에 이 창에서 하던 Claude Code 세션 (12-02 10:41 마지막 작업) — Ship the PDF app to the stores
+이어서 열까요? [Y/n]
+```
+
+Yes resumes that session in the folder it started in; no starts afresh, and the new session is not told again. Only a
+plain interactive `claude` or `codex` (flags only) asks: a prompt, a subcommand, `--resume`, `-p`, or no terminal
+on stdin goes straight to the CLI, and `ORBIT_TAKE_UP=off` turns the question off. `shell-init` without `--install`
+prints the function to read first; `--install` keeps the old startup file beside it, `--uninstall` removes the block.
+Without the shell function, a new session started in such a pane is told the session the restart cut off there first
+in its brief (at its start and its first prompt), with the command that takes it up, in place of a closed task that
+only reads alike. Anything started in the pane since the restart means the pane moved on: it is not told again.
+
 ## When the request changes
 
 Real work keeps growing: a case is added, a feature widens, a rule changes. Every such change has to
