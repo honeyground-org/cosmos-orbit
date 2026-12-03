@@ -309,6 +309,71 @@ for spec in ('space', 'a', 'ctrl+banana', 'hyper+space', ''):
 check('⑥ controls: a bare letter or space, an unknown key or modifier, nothing', len(refused) == 5, refused)
 
 
+
+# ⑧ continuous ------------------------------------------------------------------------------------------------------
+def heard_in_turns(*texts):
+    left = list(texts)
+    return lambda path: left.pop(0) if left else ''
+
+
+def press_after(seconds):
+    count = [0]
+
+    def stopped():
+        count[0] += 1
+        return count[0] * listen.STEP >= seconds
+    return stopped
+
+
+def conv(texts, sound, stopped=None, speaking=lambda: False):
+    world('A1')
+    del said[:], typed[:], copied[:]
+    return listen.converse(store, ENV, iter(sound), stopped or (lambda: False), heard_in_turns(*texts), said.append,
+                           typer=lambda target, steps: typed.append((target['target'], steps)),
+                           copy=copied.append, play=lambda name: None, speaking=speaking)
+
+
+talk = tone(VOICE, 1.0) + tone(ROOM, 1.6)
+out = conv(['테스트 돌려 줘', '린트도 돌려 줘'], talk + talk + tone(ROOM, 1), press_after(5.8))
+check('⑧ continuous: each stretch of words is written down and sent, turn after turn, until the second press',
+      out['ended'] == 'stopped' and [t[1][0][1] for t in typed] == ['테스트 돌려 줘', '린트도 돌려 줘'], (out, typed))
+out = conv(['테스트 돌려 줘'], tone(ROOM, 12) + talk + tone(ROOM, 1), press_after(15.2))
+check('⑧ continuous: a quiet room longer than %d s does not end it and says nothing' % listen.START_WAIT,
+      out['ended'] == 'stopped' and len(typed) == 1 and '아무 말도' not in ' '.join(said), (out, said))
+out = conv(['그만 들어', '안 보내져야 함'], talk + talk + tone(ROOM, 3))
+check('⑧ continuous: "그만 들어" ends it; nothing after it is sent', out['ended'] == 'said stop' and not typed, (out, typed))
+ticks2 = [0]
+
+
+def orbit_talks():
+    ticks2[0] += 1
+    return ticks2[0] * listen.STEP * 4 < 1.2               # Orbit speaks over the first stretch of sound
+out = conv(['내 목소리가 아님', '테스트 돌려 줘'], talk + talk + tone(ROOM, 1), press_after(5.8), speaking=orbit_talks)
+check("⑧ continuous: what is heard while Orbit speaks is dropped (its own words are not sent back)",
+      [t[1][0][1] for t in typed] == ['내 목소리가 아님'] or [t[1][0][1] for t in typed] == ['테스트 돌려 줘'], typed)
+check('⑧ …only the stretch after Orbit stopped speaking was written down', len(typed) == 1, typed)
+del events[:]
+live.clear()
+t = fake_trigger('continuous')
+seen = [t.pressed(), t.released(), t.pressed()]
+check('⑧ the shortcut in continuous: press starts, release nothing, press again stops',
+      seen == ['started', None, 'stopped'], seen)
+starts = []
+listen.start_detached = lambda home, how='continuous', environ=None: starts.append(how) or 4321
+out = voice.on_prompt(store, {'prompt': '올빗 대화 모드 켜', 'session_id': 's'}, speak=said.append)
+check('⑧ "올빗 대화 모드 켜" typed or said is answered by Orbit (blocked)', out and out['decision'] == 'block', out)
+check('⑧ …and starts a continuous listening away from the session', starts == ['continuous'], starts)
+listen.stop_file(home, os.getpid()).parent.mkdir(parents=True, exist_ok=True)
+listen.recording_file(home, os.getpid()).write_text('continuous')
+out = voice.on_prompt(store, {'prompt': '그만 들어', 'session_id': 's'}, speak=said.append)
+check('⑧ "그만 들어" asks every running listening to end (its stop file)', listen.stop_file(home, os.getpid()).exists()
+      and out['decision'] == 'block', out)
+for leftover in (listen.stop_file(home, os.getpid()), listen.recording_file(home, os.getpid())):
+    leftover.unlink()
+check('⑧ controls: "대화 모드 컴포넌트 만들어 줘", "그만해" are not this',
+      not voice.converse_control('대화 모드 컴포넌트 만들어 줘') and not voice.converse_control('그만해'))
+
+
 # ⑦ through the real prompt hook ----------------------------------------------------------------------------------
 def hook(payload):
     return subprocess.run([sys.executable, '-m', 'harness.cli', '--home', str(home), 'hook', 'prompt', '--host',

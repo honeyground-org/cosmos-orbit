@@ -39,7 +39,7 @@ import wave
 
 RATE = 16000
 STEP = 0.05                     # seconds of sound per level reading
-HOWS = ('hold', 'listen')
+HOWS = ('hold', 'listen', 'continuous')
 BUILT_IN_HOW = 'listen'
 START_WAIT = 8.0                # listen: no words within this long ends it
 QUIET_END = 1.2                 # listen: this long quiet after the words ends it
@@ -57,7 +57,8 @@ HANGUL = re.compile(r'[가-힣]')
 
 def how_value(value):
     value = str(value or '').strip().lower()
-    return {'tap': 'listen', '리슨': 'listen', '홀드': 'hold'}.get(value, value) if value else None
+    return {'tap': 'listen', '리슨': 'listen', '홀드': 'hold', '대화': 'continuous', '지속': 'continuous',
+            'conversation': 'continuous'}.get(value, value) if value else None
 
 
 def level(chunk):
@@ -211,6 +212,46 @@ def recording_file(home, pid=None):
     return Path(home) / 'voice' / ('listen.%d.rec' % (pid or os.getpid()))
 
 
+def running(home):
+    """[(pid, how)] of the listenings recording now (their recording files, their processes alive)."""
+    found = []
+    for path in (Path(home) / 'voice').glob('listen.*.rec'):
+        try:
+            pid = int(path.name.split('.')[1])
+            os.kill(pid, 0)
+            found.append((pid, path.read_text().strip()))
+        except (OSError, ValueError, IndexError):
+            continue
+    return found
+
+
+def stop_all(home):
+    """Ask every listening recording now to end (`cosmos-orbit listen --stop`, "그만 들어"): how many were asked."""
+    asked = 0
+    for pid, _ in running(home):
+        stop_file(home, pid).write_text('stop')
+        asked += 1
+    return asked
+
+
+def start_detached(home, how='continuous', environ=None):
+    """`cosmos-orbit listen --how HOW` away from the caller (said or typed: "올빗 대화 모드 켜"): its pid, or None when one
+    already records in that way."""
+    if any(h == how for _, h in running(home)):
+        return None
+    from .service import _program
+    program, extra = _program()
+    log = Path(home) / 'logs' / 'listen.log'
+    log.parent.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ if environ is None else environ, **extra)
+    for name in ('CMUX_SURFACE_ID', 'CMUX_PANEL_ID'):     # the keyboard's pane, not the pane that asked, is "here"
+        env.pop(name, None)
+    with open(str(log), 'ab') as out:
+        return subprocess.Popen(list(program) + ['--home', str(home), 'listen', '--how', how, '--from-hotkey'],
+                                stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True,
+                                env=env).pid
+
+
 def agent_of(store, surface, screen):
     """'claude', 'codex' or 'agent' when the pane runs one (Orbit's own record of the pane, else its screen), else None."""
     if store is not None and surface:
@@ -355,6 +396,15 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
             return {'did': 'no recorder', 'said': line, 'reason': 'ffmpeg is needed to record (brew install ffmpeg)'}
         source = microphone(ffmpeg)
     marker.write_text(how)
+    if how == 'continuous':
+        try:
+            return converse(store, env, source, stopped, transcriber, speak, typer, copy, play, spawn, run)
+        finally:
+            for path in (marker, stop):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
     try:
         pcm, why, ear = record(how, source, stopped, started=lambda: cue('start', play))
     except RuntimeError as error:
@@ -386,6 +436,100 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
         heard = ''
     result['heard'] = heard
     return dict(result, **act(store, heard, env, run, speak, typer, copy, spawn))
+
+
+TAIL = 0.4                      # continuous: after Orbit stops speaking, this long is still not listened to
+
+
+def converse(store, environ, source, stopped, transcriber, speak, typer=None, copy=None, play=None, spawn=None,
+             run=None, speaking=None):
+    """Continuous: one microphone open until stopped (a second press, `listen --stop`, "그만 들어", Enter or Ctrl-C in
+    a terminal). Each stretch of words, ended by QUIET_END of quiet, is written down and done like one turn, on a
+    worker so the microphone is read on meanwhile. While Orbit speaks (its speakers' pid files, voice.speaking) and
+    TAIL after, what is heard is dropped: its own words and answers read aloud are not taken as yours."""
+    import queue
+    import threading
+    from . import voice
+    from .store import Store
+    home = Path(store.home)
+    speaking = speaking or (lambda: voice.speaking(home))
+    jobs, done = queue.Queue(), []
+    ended = threading.Event()
+
+    def worker():
+        own = Store(home)                               # the store's connection stays in its own thread
+        try:
+            while True:
+                pcm = jobs.get()
+                if pcm is None:
+                    return
+                try:
+                    heard = ' '.join(str(transcriber(write_wav(_slot(home) / 'heard.wav', pcm)) or '').split())
+                except RuntimeError as error:
+                    done.append({'did': 'not written', 'reason': str(error)})
+                    continue
+                finally:
+                    shutil.rmtree(str(_slot(home)), ignore_errors=True)
+                if not heard or QUIET_WORDS.match(heard):
+                    done.append({'did': 'dropped', 'heard': heard})
+                    continue
+                if voice.converse_control(heard) == 'stop':
+                    ended.set()
+                    done.append({'did': 'stop', 'heard': heard})
+                    return
+                done.append(dict(act(own, heard, environ, run, speak, typer, copy, spawn), heard=heard))
+        finally:
+            own.close()
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    ear, pcm, quiet_left, why, checked, busy = Ear('listen'), bytearray(), 0.0, 'ended', 0, False
+    cue('start', play)
+    speak('대화 모드예요. 끝내려면 그만 들어, 라고 하세요.')
+    was = False
+    try:
+        for chunk in source:
+            now = bool(stopped())
+            if now and not was:
+                why = 'stopped'
+                break
+            was = now
+            if ended.is_set():
+                why = 'said stop'
+                break
+            checked += 1
+            if checked % 4 == 1:                        # five times a second is enough to hear Orbit start talking
+                busy = speaking()
+            if busy:
+                ear, pcm, quiet_left = Ear('listen'), bytearray(), TAIL
+                continue
+            if quiet_left > 0:
+                quiet_left -= STEP
+                continue
+            pcm += chunk
+            end = ear.feed(level(chunk))
+            if end == 'nothing':                         # a quiet room: start again, nothing said
+                ear, pcm = Ear('listen'), bytearray()
+            elif end in ('quiet', 'limit'):
+                jobs.put(bytes(pcm))
+                ear, pcm = Ear('listen'), bytearray()
+    except KeyboardInterrupt:
+        why = 'stopped'
+    jobs.put(None)
+    thread.join(timeout=180)
+    if ended.is_set():
+        why = 'said stop'
+    cue('stop', play)
+    if why != 'said stop':
+        speak('대화 모드를 껐어요.')
+    else:
+        speak('대화 모드를 끌게요.')
+    return {'how': 'continuous', 'ended': why, 'turns': done, 'did': 'conversation'}
+
+
+def _slot(home):
+    path = Path(home) / 'voice' / ('listen.%d.turn' % os.getpid())
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
 
 def from_terminal_stop(stream=None):

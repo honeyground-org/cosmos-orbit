@@ -661,6 +661,9 @@ def on_prompt(store, payload, speak=None):
     how = listen_control(payload.get('prompt'))
     if how:
         return on_listen_prompt(store, payload, how, speak)
+    conversation = converse_control(payload.get('prompt'))
+    if conversation:
+        return on_converse_prompt(store, payload, conversation, speak)
     claude = claude_control(payload.get('prompt'))
     if claude:
         return on_claude_prompt(store, payload, claude, speak)
@@ -825,12 +828,65 @@ def on_claude_prompt(store, payload, want, speak=None):
 
 LISTEN_CONTROL = re.compile(
     r'^\s*(?:음+[,.]?\s*)?(?:(?:올빗|orbit)\s*(?:의\s*)?)?(?:듣기|받아쓰기|listen(?:ing)?)\s*[,.]?\s*'
-    r'(?:(?:모드|방식|mode)\s*)?(?:를|을|은|는)?\s*(?P<how>홀드|hold|리슨|listen|탭|tap)\s*'
+    r'(?:(?:모드|방식|mode)\s*)?(?:를|을|은|는)?\s*(?P<how>홀드|hold|리슨|listen|탭|tap|지속\s*대화|대화|지속|연속|continuous)\s*'
     r'(?:(?:모드|방식|mode)\s*)?(?:으로|로)?\s*'
     r'(?:(?:바꿔|바꾸어|바꿔서|변경해|전환해|설정해|해|돌려)\s*)?(?:줘요|줘|주세요|줄래|요)?\s*[.!?。]*\s*$', re.I)
-LISTEN_HOWS = {'홀드': 'hold', 'hold': 'hold', '리슨': 'listen', 'listen': 'listen', '탭': 'listen', 'tap': 'listen'}
+LISTEN_HOWS = {'홀드': 'hold', 'hold': 'hold', '리슨': 'listen', 'listen': 'listen', '탭': 'listen', 'tap': 'listen',
+               '대화': 'continuous', '지속': 'continuous', '연속': 'continuous', 'continuous': 'continuous'}
 SAID_ON_LISTEN = {'hold': '올빗 듣기를 홀드로 바꿨어요. 단축키를 누르고 있는 동안만 들어요.',
-                  'listen': '올빗 듣기를 리슨으로 바꿨어요. 한 번 누르면 말이 끝날 때까지 듣고 알아서 멈춰요.'}
+                  'listen': '올빗 듣기를 리슨으로 바꿨어요. 한 번 누르면 말이 끝날 때까지 듣고 알아서 멈춰요.',
+                  'continuous': '올빗 듣기를 대화 모드로 바꿨어요. 한 번 누르면 끌 때까지 계속 들어요.'}
+CONVERSE = re.compile(
+    r'^\s*(?:음+[,.]?\s*)?(?:(?:올빗|orbit)\s*(?:의\s*)?)?(?:(?P<what>(?:지속\s*)?대화\s*모드|듣기|conversation(?:\s*mode)?|'
+    r'listening)\s*(?:를|을|은|는)?\s*(?P<verb>켜라|켜|켜기|시작해|시작|꺼라|꺼|끄기|끄|끝내|끝|종료|그만|멈춰|on|off|start|stop)'
+    r'|(?P<enough>그만\s*들어|듣기\s*그만|그만\s*듣기|stop\s*listening))\s*(?:도\s*돼)?\s*(?:해\s*)?'
+    r'(?:줘요|줘|주세요|요)?\s*[.!?。]*\s*$', re.I)
+STARTS = ('켜라', '켜', '켜기', '시작해', '시작', 'on', 'start')
+
+
+def converse_control(text):
+    """'start' or 'stop' for a prompt (or words heard) that only starts or ends Orbit's continuous listening ("올빗
+    대화 모드 켜", "대화 모드 꺼", "그만 들어"), else None ("대화 모드 컴포넌트 만들어 줘", "듣기 평가 문제 만들어 줘")."""
+    match = CONVERSE.match(str(text or ''))
+    if not match:
+        return None
+    if match.group('enough'):
+        return 'stop'
+    return 'start' if match.group('verb').lower() in STARTS else 'stop'
+
+
+def on_converse_prompt(store, payload, want, speak=None, starter=None):
+    """"올빗 대화 모드 켜": continuous listening started away from the session; "대화 모드 꺼", "그만 들어": every
+    listening asked to end. The prompt goes no further."""
+    from . import listen
+    session = payload.get('session_id')
+    say = speak or (lambda text: announce(store, text, session, force=True))
+    if want == 'start':
+        pid = (starter or listen.start_detached)(store.home, 'continuous')
+        line = '대화 모드를 켤게요.' if pid else '대화 모드는 이미 켜져 있어요.'
+        reason = ('Orbit: continuous listening started (pid %s); say "그만 들어" or press the shortcut to end it.' % pid
+                  if pid else 'Orbit: continuous listening is already on.')
+        if not pid:
+            say(line)                                    # a started one says so itself when its microphone opens
+    else:
+        asked = listen.stop_all(store.home)
+        line = '대화 모드를 끌게요.' if asked else '지금 듣고 있지 않아요.'
+        reason = 'Orbit: %d listening(s) asked to end.' % asked
+        if not asked:
+            say(line)
+    return {'decision': 'block', 'reason': reason + ' ' + line}
+
+
+def speaking(home):
+    """Whether one of Orbit's speakers is alive now (its pid file, spawn()): continuous listening drops what it hears
+    meanwhile."""
+    for path in (Path(home) / 'voice').glob('*.pid'):
+        try:
+            os.kill(int(path.read_text()), 0)
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
 
 
 def listen_control(text):
@@ -844,8 +900,8 @@ def listen_control(text):
 def set_listen(store, how):
     """How the shortcut listens, for every session from its next press (listen.py reads it at each press)."""
     from .continuity import settings_path, update_settings
-    if how not in ('hold', 'listen'):
-        raise ValueError('How to listen is hold or listen')
+    if how not in ('hold', 'listen', 'continuous'):
+        raise ValueError('How to listen is hold, listen or continuous')
     before = []
 
     def apply(section):

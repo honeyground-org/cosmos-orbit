@@ -179,7 +179,9 @@ def main(argv=None):
                                                'end), write it down on this Mac (cosmos-orbit voice install whisper), '
                                                'then move to the session named or send it to the Claude Code or Codex '
                                                'pane the keyboard is in, and say what was done')
-    listen_cmd.add_argument('--how', choices=('hold', 'listen'), help='built in: cosmos-orbit voice listen')
+    listen_cmd.add_argument('--how', choices=('hold', 'listen', 'continuous'), help='built in: cosmos-orbit voice '
+                            'listen; continuous: on until stopped (Enter, --stop, or say "그만 들어")')
+    listen_cmd.add_argument('--stop', action='store_true', help='end every listening now (a continuous one too)')
     listen_cmd.add_argument('--english', action='store_true', help='written down as English (built in: Korean)')
     listen_cmd.add_argument('--from-hotkey', action='store_true', help=argparse.SUPPRESS)
     go_cmd = sub.add_parser('go', help='Move the screen and the keyboard to the cmux session named (a workspace name, its '
@@ -967,11 +969,24 @@ def main(argv=None):
                     return 1
         elif args.command == 'listen':
             from . import listen
-            stopped = None if args.from_hotkey or (args.how or listen.how_now(store)) != 'hold' else (
-                listen.from_terminal_stop())
-            if stopped is not None:
-                print('듣고 있어요. 다 말했으면 Enter (listening; press Enter when done)', file=sys.stderr, flush=True)
-            result = listen.turn(store, args.how, korean=not args.english, stopped=stopped)
+            if args.stop:
+                result = {'asked_to_end': listen.stop_all(store.home)}
+            else:
+                how = args.how or listen.how_now(store)
+                stopped = None if args.from_hotkey or how == 'listen' else listen.from_terminal_stop()
+                if stopped is not None:
+                    print('듣고 있어요. 끝내려면 Enter (listening; press Enter to end)', file=sys.stderr, flush=True)
+                    terminal, file_stop = stopped, listen.stop_file(store.home)
+
+                    def stopped():                      # Enter here, or listen --stop / the shortcut elsewhere
+                        if file_stop.exists():
+                            try:
+                                file_stop.unlink()
+                            except OSError:
+                                pass
+                            return True
+                        return terminal()
+                result = listen.turn(store, how, korean=not args.english, stopped=stopped)
         elif args.command == 'voice':
             from . import voice
             from .offload import here_session
@@ -1003,7 +1018,7 @@ def main(argv=None):
                 if args.text:
                     how = listen.how_value(args.text)
                     if how not in listen.HOWS:
-                        raise ValueError('cosmos-orbit voice listen hold|listen')
+                        raise ValueError('cosmos-orbit voice listen hold|listen|continuous')
                     result = voice.set_listen(store, how)
                     result['said'] = voice.SAID_ON_LISTEN[how]
                 else:

@@ -8,8 +8,9 @@ Accessibility or Input Monitoring permission (nothing else typed is seen). Measu
 system's Python 3.9: a process running only Carbon's event loop got no events; with NSApplication's run loop it got
 the press (kind 5) and the release (kind 6) of ctrl+option+cmd+F19 sent by System Events.
 
-A press starts `cosmos-orbit listen` in the way set then (voice listen hold|listen, read at each press). Hold: the
-release ends the recording. Listen: it ends by itself when the words end; a second press ends it at once. The end
+A press starts `cosmos-orbit listen` in the way set then (voice listen hold|listen|continuous, read at each press).
+Hold: the release ends the recording. Listen: it ends by itself when the words end; a second press ends it at once.
+Continuous: it listens on, turn after turn, until a second press (or "그만 들어"). The end
 is a stop file the listening reads (listen.stop_file), not a signal: a release that comes before the listening is
 ready cannot kill it. A press while a listening still records (listen.recording_file) starts no second one.
 """
@@ -68,7 +69,7 @@ class Trigger:
 
     def pressed(self):
         if self.pid and self._recording(self.pid):
-            if self.how == 'listen':
+            if self.how in ('listen', 'continuous'):
                 self._stop(self.pid)
                 return 'stopped'
             return 'busy'                             # hold: the same press still held (a repeat), nothing new
