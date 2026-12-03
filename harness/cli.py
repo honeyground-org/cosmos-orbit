@@ -71,6 +71,13 @@ def _voice_prompt(store, payload, host):
     except Exception as error:  # noqa: BLE001 - never at the cost of the hook
         hook_log(store, 'voice stop skipped: ' + repr(error)[:200])
     try:
+        from . import voice
+        said = voice.on_prompt(store, payload)          # "올빗 음성 꺼/켜/자동": Orbit's voice switch, nothing else
+        if said:
+            return said
+    except Exception as error:  # noqa: BLE001
+        hook_log(store, 'voice switch skipped: ' + repr(error)[:200])
+    try:
         from . import go, voice
         session = payload.get('session_id')
         return go.on_prompt(store, payload, host, speak=lambda text: voice.announce(store, text, session))
@@ -130,12 +137,16 @@ def main(argv=None):
     shell_cmd.add_argument('--install', action='store_true', help='Write it under the Orbit home and source it from '
                            '~/.zshrc or ~/.bashrc (the old file is kept beside it)')
     shell_cmd.add_argument('--uninstall', action='store_true', help='Remove that block from the startup file')
-    voice_cmd = sub.add_parser('voice', help='Events said aloud while Claude Code\'s /voice is on (done, waiting for '
-                                              'you, stopped by an error, a move): on | off (override /voice) | reset '
-                                              '(follow /voice again) | status | stop | say TEXT [--session [ID] | --global] '
-                                              '[--voice NAME] [--sentences N]')
-    voice_cmd.add_argument('action', nargs='?', choices=('on', 'off', 'reset', 'status', 'stop', 'say'))
-    voice_cmd.add_argument('text', nargs='?', help='say: the words to read now')
+    voice_cmd = sub.add_parser('voice', help='Orbit\'s voice: events said aloud (done, waiting for you, stopped by an '
+                                              'error, a move); what you hear, not what you say. on | off | auto (built in: while Claude Code\'s /voice is '
+                                              'on) | reset | status | stop | say TEXT | engines | install NAME | use NAME '
+                                              '| remove NAME [--session [ID] | --global] [--voice NAME] [--sentences N] '
+                                              '[--allow-remote]')
+    voice_cmd.add_argument('action', nargs='?', choices=('on', 'off', 'auto', 'reset', 'status', 'stop', 'say', 'engines',
+                                                         'install', 'use', 'remove'))
+    voice_cmd.add_argument('text', nargs='?', help='say: the words to read now; install, use, remove: the engine')
+    voice_cmd.add_argument('--allow-remote', action='store_true', help='install or use an engine that sends what it '
+                           'reads out of this machine (edge)')
     voice_cmd.add_argument('--session', nargs='?', const='', default=None, metavar='ID',
                            help='this session (default) or the one named; stop: only its speech')
     voice_cmd.add_argument('--global', dest='global_default', action='store_true', help='every session (<home>/settings.json)')
@@ -929,7 +940,19 @@ def main(argv=None):
             from . import voice
             from .offload import here_session
             session, _, how = here_session(store, args.session or None)
-            if args.action == 'stop':
+            if args.action in ('engines', 'install', 'use', 'remove'):
+                from . import voice_engines
+                if args.action == 'engines':
+                    result = voice_engines.listing(store)
+                elif not args.text:
+                    raise ValueError('cosmos-orbit voice %s NAME (cosmos-orbit voice engines lists them)' % args.action)
+                elif args.action == 'install':
+                    result = voice_engines.install(store, args.text, args.allow_remote, out=sys.stderr)
+                elif args.action == 'use':
+                    result = voice_engines.select(store, args.text, args.allow_remote)
+                else:
+                    result = voice_engines.remove(store, args.text)
+            elif args.action == 'stop':
                 result = {'stopped': voice.stop(store.home, session if args.session is not None else None)}
             elif args.action == 'say':
                 if not args.text:
@@ -937,9 +960,9 @@ def main(argv=None):
                 result = voice.say_now(store, args.text, args.voice_name)
             else:
                 changed = None
-                if args.action in ('on', 'off', 'reset') or args.voice_name is not None or args.sentences is not None:
+                if args.action in ('on', 'off', 'auto', 'reset') or args.voice_name is not None or args.sentences is not None:
                     changed = voice.configure(store, 'global' if args.global_default else 'session', session,
-                                              mode=args.action if args.action in ('on', 'off') else None,
+                                              mode=args.action if args.action in ('on', 'off', 'auto') else None,
                                               voice=args.voice_name, sentences=args.sentences,
                                               reset=args.action == 'reset')
                 result = voice.view(store, session, how, changed)

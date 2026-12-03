@@ -5,8 +5,11 @@ The user, 2026-12-03: "응답을 TTS로 해서 말로 들을 수 있도록 하�
 되어 있느냐가 중요한거 같아. 따라서 /voice 모드를 해 놓는다고 하면 바로 올빗의 음성 모드가 온이 되어 음성으로 듣게 될 수 있으면
 될거 같아." Nothing to turn on in Orbit: it speaks while Claude Code's /voice is on, read when each event happens
 (claude_voice), so turning /voice on or off is heard from the next event in every session; /voice off, or never
-turned on, says nothing. "cosmos-orbit voice on|off" (a session, ORBIT_VOICE, --global) overrides it, "voice reset"
-follows /voice again. At the end of a turn (the Stop hook, when Orbit lets the turn end):
+turned on, says nothing. That is the switch "auto", built in: "cosmos-orbit voice on|off" (a session, ORBIT_VOICE,
+--global) overrides it, "voice auto" follows /voice again ("voice reset" removes a scope's own setting), and a prompt
+that only says so ("올빗 음성 꺼/켜/자동") sets it for every session. The switch decides only what you hear, at each
+event (the user: "음성을 말하는 것과 듣는 것은 다르잖아"): what you say is written by /voice under its own setting, which
+Orbit never changes. At the end of a turn (the Stop hook, when Orbit lets the turn end):
   - the session you are looking at (in cmux: the pane the keyboard is in; outside cmux, always) says it is done and
     its conclusion, or, when the answer ends with a question to you, the question (headline); code, tables, links
     and paths are never read;
@@ -48,7 +51,8 @@ from . import audio
 SECTION = 'voice'
 ENV = 'ORBIT_VOICE'
 SESSION_KEY = 'voice_session:'
-BUILT_IN = {'mode': 'off', 'sentences': 3}      # when neither Orbit nor Claude Code's /voice says: not listening
+BUILT_IN = {'mode': 'auto', 'sentences': 3}     # auto: said while Claude Code's /voice is on; unset /voice: silent
+MODES = ('on', 'off', 'auto')
 CLAUDE_VOICE = 'claude /voice'
 POLICY_FILES = (Path('/Library/Application Support/ClaudeCode/managed-settings.json'),
                 Path('/etc/claude-code/managed-settings.json'))
@@ -63,7 +67,7 @@ POLL = 0.2                      # how often a reading looks at the earphone and 
 
 def mode_value(value):
     value = str(value or '').strip().lower()
-    return value if value in ('on', 'off') else None
+    return value if value in MODES else None
 
 
 def sentences_value(value):
@@ -133,14 +137,29 @@ def effective(store, session=None, environ=None, data=None, cwd=None):
     section = section if isinstance(section, dict) else {}
     own = mode_value(store.preference(SESSION_KEY + session)) if session else None
     heard, said_by = claude_voice(env, cwd)
-    for value, source in ((own, 'session'), (mode_value(env.get(ENV)), 'environment'),
-                          (mode_value(section.get('mode')), 'global'),
-                          ({True: 'on', False: 'off'}.get(heard), CLAUDE_VOICE), (BUILT_IN['mode'], 'built-in')):
-        if value:
+    for setting, set_by in ((own, 'session'), (mode_value(env.get(ENV)), 'environment'),
+                            (mode_value(section.get('mode')), 'global'), (BUILT_IN['mode'], 'built-in')):
+        if setting:
             break
-    return {'mode': value, 'mode_source': source, 'claude_voice': {True: 'on', False: 'off'}.get(heard, 'unset'),
-            'claude_voice_file': said_by, 'voice': str(section.get('voice') or '').strip() or None,
+    value, source = setting, set_by
+    if setting == 'auto':                               # follow /voice; never turned on (or no Claude Code): silent
+        value = 'on' if heard else 'off'
+        source = CLAUDE_VOICE if heard is not None else set_by
+    from .voice_engines import selected
+    return {'mode': value, 'mode_source': source, 'setting': setting, 'setting_source': set_by,
+            'claude_voice': {True: 'on', False: 'off'}.get(heard, 'unset'), 'claude_voice_file': said_by,
+            'tts': selected(section, 'tts'), 'stt': selected(section, 'stt'),
+            'voice': str(section.get('voice') or '').strip() or None,
             'sentences': sentences_value(section.get('sentences')) or BUILT_IN['sentences'], 'engine': engine(env)}
+
+
+def _tts(store):
+    """The chosen speech engine ready to run (voice_engines.runner), or None for say. Never raises in a hook."""
+    try:
+        from .voice_engines import runner
+        return runner(store, 'tts')
+    except Exception:  # noqa: BLE001 - a broken engine entry is read by say, not silence
+        return None
 
 
 FENCE = re.compile(r'\x60\x60\x60.*?(?:\x60\x60\x60|$)', re.S)
@@ -233,9 +252,10 @@ def utterance(store, payload, host, environ=None, run=None):
     env = os.environ if environ is None else environ
     session = payload.get('session_id')
     settings = effective(store, session, env, cwd=payload.get('cwd'))
-    if settings['mode'] != 'on' or not settings['engine']:
+    if settings['mode'] != 'on':
         return None
-    if _exec_run(host, payload, env):
+    tts = _tts(store)
+    if not (settings['engine'] or tts) or _exec_run(host, payload, env):
         return None
     said = str(payload.get('last_assistant_message') or '').strip()
     if not said:
@@ -260,7 +280,7 @@ def utterance(store, payload, host, environ=None, run=None):
     if not text:
         return None
     return {'session': session, 'text': text, 'engine': settings['engine'], 'korean': korean,
-            'voice': settings['voice']}
+            'voice': settings['voice'], 'tts': tts}
 
 
 def _cut(text, limit):
@@ -287,13 +307,16 @@ def hook_failure(store, payload, host, environ=None, run=None):
     """A session stopped by an error (Claude Code's StopFailure): one line, wherever you are looking. Returns the pid."""
     env = os.environ if environ is None else environ
     settings = effective(store, payload.get('session_id'), env, cwd=payload.get('cwd'))
-    if settings['mode'] != 'on' or not settings['engine'] or _exec_run(host, payload, env):
+    if settings['mode'] != 'on' or _exec_run(host, payload, env):
+        return None
+    tts = _tts(store)
+    if not (settings['engine'] or tts):
         return None
     seen = where(env, run, payload.get('cwd'))
     name = '' if seen['focused'] else re.sub(r'\s*세션$', '', str(seen.get('label') or '')).strip()
     text = ('%s 세션이 오류로 멈췄어요.' % spoken(name)) if name else '이 세션이 오류로 멈췄어요.'
     return spawn(store.home, {'session': payload.get('session_id'), 'text': text, 'engine': settings['engine'],
-                              'korean': True, 'voice': settings['voice']})
+                              'korean': True, 'voice': settings['voice'], 'tts': tts})
 
 
 def spoken(text):
@@ -456,10 +479,61 @@ def play(argv, text, probe=audio, route=None, before=None, seconds=None):
             return why
 
 
+PLAYERS = (('afplay',), ('paplay',), ('aplay', '-q'), ('ffplay', '-nodisp', '-autoexit', '-loglevel', 'quiet'))
+
+
+def player(environ=None):
+    """argv that plays an audio file named after it (macOS afplay; paplay, aplay or ffplay elsewhere;
+    ORBIT_VOICE_PLAYER names another), or None."""
+    env = os.environ if environ is None else environ
+    chosen = env.get('ORBIT_VOICE_PLAYER')
+    if chosen:
+        return [chosen] if os.access(chosen, os.X_OK) else None
+    for argv in PLAYERS:
+        path = shutil.which(argv[0])
+        if path:
+            return [path] + list(argv[1:])
+    return None
+
+
+def lead_in(path, ms=LEAD_MS):
+    """The audio after ms of silence, so a quiet Bluetooth earphone wakes before the first word; the file itself when
+    it is not plain PCM WAV (an mp3 starts as it is)."""
+    import wave
+    try:
+        with wave.open(str(path), 'rb') as source:
+            params = source.getparams()
+            frames = source.readframes(params.nframes)
+    except (wave.Error, EOFError, OSError):
+        return Path(path)
+    padded = Path(str(path) + '.lead.wav')
+    quiet = (b'\x80' if params.sampwidth == 1 else b'\x00') * (
+        int(params.framerate * ms / 1000) * params.sampwidth * params.nchannels)
+    with wave.open(str(padded), 'wb') as target:
+        target.setparams(params)
+        target.writeframes(quiet + frames)
+    return padded
+
+
+def _render(request):
+    """The line spoken into a file by the chosen engine, before the turn in the queue; None: say reads it."""
+    tts = request.get('tts')
+    if not tts:
+        return None
+    try:
+        from .voice_engines import render
+        return render(tts, request['text'], request.get('korean'), _dir(request['home']) / 'lines')
+    except Exception as error:  # noqa: BLE001 - a failing engine is read by say, not silence
+        _note('%s did not speak (%s); read by say instead' % (tts.get('name'), str(error)[:300]))
+        return None
+
+
 def _speak(request, probe=audio):
     import fcntl
     home = request['home']
     mine = _dir(home) / ('%s.%d.pid' % (_slug(request.get('session')), os.getpid()))
+    rendered = _render(request)
+    files = [rendered] if rendered else []
     try:
         with open(_dir(home) / 'lock', 'w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)            # one voice at a time: the others wait here, in order
@@ -474,19 +548,29 @@ def _speak(request, probe=audio):
                 _note('not read: the earphone it was for (%s) is gone; the sound would go to %s'
                       % ((request.get('route') or {}).get('name'), (route or {}).get('name')))
                 return
-            voice = pick(request['engine'], request.get('korean'), request.get('voice'))
-            text = request['text']
-            if probe.wireless(route) and os.path.basename(request['engine']) == 'say':
-                text = '[[slnc %d]]' % LEAD_MS + text         # the earphone wakes before the first word
-            outcome = play(command(request['engine'], voice), text, probe, route if probe.wireless(route) else None,
-                           before, request.get('seconds'))
+            playing = player() if rendered else None
+            if playing:
+                sound = lead_in(rendered) if probe.wireless(route) else rendered
+                files.append(sound)
+                outcome = play(playing + [str(sound)], '', probe, route if probe.wireless(route) else None, before,
+                               request.get('seconds') or limit(request['text']))
+            elif request.get('engine'):
+                voice = pick(request['engine'], request.get('korean'), request.get('voice'))
+                text = request['text']
+                if probe.wireless(route) and os.path.basename(request['engine']) == 'say':
+                    text = '[[slnc %d]]' % LEAD_MS + text     # the earphone wakes before the first word
+                outcome = play(command(request['engine'], voice), text, probe,
+                               route if probe.wireless(route) else None, before, request.get('seconds'))
+            else:
+                outcome = 'nothing to read it with (no player for the engine, no say)'
             if outcome != 'done':
                 _note('stopped: %s' % outcome)
     finally:
-        try:
-            mine.unlink()
-        except OSError:
-            pass
+        for path in [mine] + files:
+            try:
+                Path(path).unlink()
+            except OSError:
+                pass
 
 
 def hook_stop(store, payload, host, output=None, environ=None, run=None):
@@ -504,14 +588,49 @@ def hook_prompt(store, payload):
     return stop(store.home, session) if session and (Path(store.home) / 'voice').is_dir() else 0
 
 
-def announce(store, text, session=None, environ=None):
-    """Say one line now (a move, go.py) when events are said here; returns the pid or None."""
+def announce(store, text, session=None, environ=None, force=False):
+    """Say one line now (a move, go.py) when events are said here (force: whatever the mode, the answer to turning
+    the voice on or off); returns the pid or None."""
     env = os.environ if environ is None else environ
     settings = effective(store, session, env)
-    if settings['mode'] != 'on' or not settings['engine'] or not text:
+    if (settings['mode'] != 'on' and not force) or not text:
+        return None
+    tts = _tts(store)
+    if not (settings['engine'] or tts):
         return None
     return spawn(store.home, {'session': session or 'cli', 'text': text, 'engine': settings['engine'],
-                              'korean': bool(HANGUL.search(text)), 'voice': settings['voice']})
+                              'korean': bool(HANGUL.search(text)), 'voice': settings['voice'], 'tts': tts})
+
+
+CONTROL = re.compile(r'^\s*(?:음+[,.]?\s*)?(?:(?:올빗|orbit)\s*(?:의\s*)?)?(?:음성|목소리|보이스|voice)\s*(?:모드\s*)?'
+                     r'(?:를|을)?\s*(?P<verb>꺼라|꺼|끄기|끄|켜라|켜기|켜|자동으로|자동|off|on|auto)\s*'
+                     r'(?:줘|주세요|줄래)?\s*[.!?。]*\s*$', re.I)
+VERBS = {'꺼라': 'off', '꺼': 'off', '끄기': 'off', '끄': 'off', '켜라': 'on', '켜기': 'on', '켜': 'on',
+         '자동으로': 'auto', '자동': 'auto', 'off': 'off', 'on': 'on', 'auto': 'auto'}
+SAID_ON_CHANGE = {'on': '올빗 음성을 켰어요.', 'off': '올빗 음성을 껐어요. 다시 켜려면 올빗 음성 켜 줘, 라고 하세요.',
+                  'auto': '올빗 음성은 이제 클로드의 보이스 모드를 따라요.'}
+
+
+def control(text):
+    """'on', 'off' or 'auto' for a prompt that only asks that of Orbit's voice ("올빗 음성 꺼 줘", "음성 켜", "voice
+    auto"), else None: a prompt about anything else goes on to the model ("음성 파일 꺼내 줘")."""
+    match = CONTROL.match(str(text or ''))
+    return VERBS[match.group('verb').lower()] if match else None
+
+
+def on_prompt(store, payload):
+    """The prompt hook's part (the user, 2026-12-03: "이 기능도 온오프를 자유롭게 할 수 있어야 해"): "올빗 음성 꺼/켜/자동"
+    sets Orbit's voice for every session (as `cosmos-orbit voice off|on|auto --global` does), says so, and the prompt
+    goes no further. None for any other prompt."""
+    want = control(payload.get('prompt'))
+    if not want:
+        return None
+    session = payload.get('session_id')
+    configure(store, 'global', mode=want)
+    announce(store, SAID_ON_CHANGE[want], session, force=True)
+    state = effective(store, session, cwd=payload.get('cwd'))
+    return {'decision': 'block', 'reason': 'Orbit: voice %s for every session; here it is now %s (%s).'
+            % (want, state['mode'], state['mode_source'])}
 
 
 def configure(store, scope, session=None, mode=None, voice=None, sentences=None, reset=False):
@@ -519,7 +638,7 @@ def configure(store, scope, session=None, mode=None, voice=None, sentences=None,
     changed = {'scope': scope}
     if mode is not None:
         if mode_value(mode) is None:
-            raise ValueError('The voice mode is on or off')
+            raise ValueError('The voice mode is on, off or auto')
         changed['mode'] = mode_value(mode)
     if sentences is not None:
         if sentences_value(sentences) is None:
@@ -572,13 +691,15 @@ def view(store, session=None, how=None, changed=None):
 def say_now(store, text, voice=None):
     """cosmos-orbit voice say TEXT: read it now, queued like an answer (a check of the voice and the engine)."""
     path = engine()
-    if not path:
-        raise ValueError('No speech engine found (macOS say, espeak-ng or espeak)')
+    tts = _tts(store)
+    if not path and not tts:
+        raise ValueError('No speech engine found (macOS say, espeak-ng or espeak; or cosmos-orbit voice install NAME)')
     korean = bool(HANGUL.search(text))
     wanted = voice or effective(store)['voice']
     return {'pid': spawn(store.home, {'session': 'cli', 'text': text, 'engine': path, 'korean': korean,
-                                      'voice': wanted}),
-            'voice': pick(path, korean, wanted), 'engine': path}
+                                      'voice': wanted, 'tts': tts}),
+            'tts': (tts or {}).get('name') or 'say', 'voice': pick(path, korean, wanted) if path else None,
+            'engine': path}
 
 
 if __name__ == '__main__':
