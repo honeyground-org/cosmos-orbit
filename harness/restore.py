@@ -210,9 +210,10 @@ def _task(store, session):
         return None
 
 
-def sessions(store, days=DAYS, boot=None, now=None, current=None, followed=False, running=None):
+def sessions(store, days=DAYS, boot=None, now=None, current=None, followed=False, running=None, pane=None):
     """The sessions Orbit served that never ended, newest activity first. `running`: (IDs, panes) as §live returns
-    them (None: read them now; False: do not tell open from closed)."""
+    them (None: read them now; False: do not tell open from closed). `pane`: only the sessions of that pane (the
+    others' transcripts are not read)."""
     import time
     now = time.time() if now is None else now
     boot = boot_time() if boot is None else boot
@@ -224,7 +225,7 @@ def sessions(store, days=DAYS, boot=None, now=None, current=None, followed=False
     out = []
     for row in rows:
         hook_at = _epoch(row['at'])
-        if hook_at is None:
+        if hook_at is None or (pane and row['target'] != pane):
             continue
         # Followed: a newer session in the same pane, within the same boot. Pane names come back after a restart
         # (tmux numbers its panes from %0 again; cmux restores its panes under their old IDs), so the first session
@@ -349,11 +350,19 @@ ASK_HERE = re.compile(r'(이|현재|지금|요)\s*세션(?!\S*\s*(목록|리스�
 HANGUL = re.compile(r'[가-힣]')
 
 
+ASK_LINES = 3                  # "컴퓨터가 비정상 종료가 되었어.\n세션 리스트를 보여줘." (2026-12-02) is still one ask
+
+
 def asks(text):
-    """Whether a prompt asks for the session list: one short line, not a request for work."""
+    """Whether a prompt asks for the session list: short (at most ASK_LINES lines), not a request for work.
+
+    2026-12-02: after a reboot the user typed "컴퓨터가 비정상 종료가 되었어." and "세션 리스트를 보여줘." on two lines
+    into four panes; a rule of one line only let every one of them through to the model, which then had to find the
+    sessions by hand."""
     text = (text or '').strip()
-    if not text or len(text) > ASK_LENGTH or '\n' in text:
+    if not text or len(text) > ASK_LENGTH or text.count('\n') >= ASK_LINES:
         return False
+    text = ' '.join(text.split())
     return bool(ASK.search(text)) and not ASK_NOT.search(text) and not ASK_HERE.search(text)
 
 
@@ -593,3 +602,262 @@ def on_prompt(store, payload, host, at=None, terminal=None, run=None, running=No
     store.preference(key, json.dumps({'at': at, 'asked': text, 'korean': korean,
                                       'rows': [{k: r.get(k) for k in keep} for r in rows]}, ensure_ascii=False))
     return {'decision': 'block', 'reason': offer_text(found, rows, korean, bool(terminal))}
+
+
+# ---------------------------------------------------------------- this pane's own: what the restart cut off here
+#
+# The user, 2026-12-02: after a reboot it is too hard to take up again what each pane was doing. cmux brings every
+# pane back (under its old ID; tmux numbers from %0 again) but, with `terminal.autoResumeAgentSessions` off since the
+# 2026-11-23 overload, leaves the agents idle; typing `claude` there starts a new session, and cmux then binds the
+# pane to it, so the one the restart cut off there can only be found again in a list of every session. Two ways back,
+# both for the first start in a pane after the restart only (anything started there since means the pane moved on):
+#   - the shell asks: `claude` or `codex` typed in such a pane asks whether to take that session up (§SHELL_SCRIPT,
+#     reading `cosmos-orbit here`); a no starts afresh and tells this hook so (ORBIT_TAKE_UP=declined);
+#   - the new session is told: at its start and its first prompt the hook puts the session the restart cut off in its
+#     pane first, with the command that takes it up, in place of a closed task that only reads alike (§lifecycle).
+
+TAKE_UP_ENV = 'ORBIT_TAKE_UP'      # off: the shell never asks; declined: the user started afresh in the pane
+HERE_TOLD_KEY = 'restore_here_told:'
+PANE_HELD_KEY = 'restore_pane_held:'   # '<boot>:<session>': the first session started in the pane since that boot
+
+
+def _hold(store, pane, boot, session):
+    """Records the first session started in a pane since the boot (only in a pane the restart cut a session off in).
+
+    A session ended with /exit or /clear leaves no row in `terminals` (§wake.note), so the rows alone cannot say that
+    the pane has moved on (measured 2026-12-02: a pane whose session after the restart had been cleared still offered
+    the one the restart cut off there)."""
+    stamp = '%d:' % int(boot)
+    if pane and session and not (store.preference(PANE_HELD_KEY + pane) or '').startswith(stamp):
+        store.preference(PANE_HELD_KEY + pane, stamp + session)
+
+
+def _moved_on(store, pane, boot, exclude=None):
+    """Whether a session other than `exclude` has run in this pane since the boot."""
+    held = store.preference(PANE_HELD_KEY + pane) or ''
+    if held.startswith('%d:' % int(boot)) and held.split(':', 1)[1] != exclude:
+        return True
+    for table in ('terminals', 'ended_terminals'):
+        for row in store.db.execute('SELECT session, at FROM %s WHERE target=?' % table, (pane,)):
+            if row['session'] != exclude and (_epoch(row['at']) or 0) >= boot:
+                return True
+    return False
+
+
+def cut_here(store, pane, host=None, session=None, boot=None, now=None):
+    """The newest session the restart cut off in this pane, or None: none was, or another session has started in the
+    pane since the boot. `host`: only that host's sessions. `session`: the session asking, never itself."""
+    boot = boot_time() if boot is None else boot
+    if not pane or not boot or _moved_on(store, pane, boot, exclude=session):
+        return None
+    for row in sessions(store, boot=boot, now=now, current=session, running=False, pane=pane)['sessions']:
+        if row['state'] == 'interrupted' and not row['current'] and (host is None or row['host'] == host):
+            return row
+    return None
+
+
+def _pane_of(store, session):
+    """The pane the session runs in: the one its hooks recorded (§wake.note), else the one this hook runs in (a session
+    in a folder Orbit serves no task for records none)."""
+    row = store.db.execute('SELECT target FROM terminals WHERE session=?', (session,)).fetchone() if session else None
+    if row and row['target']:
+        return row['target']
+    from .typist import detect
+    return (detect() or {}).get('target')
+
+
+def cut_for(store, session, boot=None, now=None):
+    """The session the restart cut off in this session's pane, unless the user chose to start afresh there."""
+    if not session or os.environ.get(TAKE_UP_ENV) == 'declined':
+        return None
+    return cut_here(store, _pane_of(store, session), session=session, boot=boot, now=now)
+
+
+def here_line(row, boot=None):
+    """What the new session is told: the session the restart cut off in its pane, and how to take it up there."""
+    what = _what(row)
+    label, step = _next(row)
+    line = ('[orbit] CUT OFF HERE BY THE RESTART%s: this pane ran %s session %s (last worked %s, in %s)'
+            % ((' (' + _local(boot) + ')') if boot else '', 'Codex' if row['host'] == 'codex' else 'Claude Code',
+               row['session'], row['last_local'], _home(row['folder']) or 'an unknown folder'))
+    if what:
+        line += ' — doing: ' + what
+    if step and step != what:
+        line += '; %s: %s' % ('latest request' if label == 'latest' else 'next', step)
+    return line + ('. Before anything else, tell the user in their language what it was doing and that it is taken up '
+                   'in this pane with /exit and then `%s`; this new session does not carry its conversation.'
+                   % row['resume'])
+
+
+def here_note(store, session, event, source=None, boot=None, now=None):
+    """The hook's line for a new session in a pane the restart cut a session off in: at its start (a fresh start, not
+    a resume or a compaction, and not when the user said no to taking it up) and once more at its first prompt. Any
+    session that starts there holds the pane: the ones after it are not told, nor asked by the shell."""
+    boot = boot_time() if boot is None else boot
+    if not session or not boot:
+        return ''
+    if event == 'session-start':
+        pane = _pane_of(store, session)
+        row = cut_here(store, pane, session=session, boot=boot, now=now)
+        if not row:
+            return ''
+        _hold(store, pane, boot, session)
+        if source not in (None, '', 'startup') or os.environ.get(TAKE_UP_ENV) == 'declined':
+            # A resumed (or cleared, or compacted) session was chosen, or the user said no: not told at its prompt either.
+            store.preference(HERE_TOLD_KEY + session, 'started:' + str(source or 'declined'))
+            return ''
+        return here_line(row, boot)
+    if event != 'prompt' or store.preference(HERE_TOLD_KEY + session):
+        return ''
+    row = cut_for(store, session, boot=boot, now=now)
+    if not row:
+        return ''
+    store.preference(HERE_TOLD_KEY + session, row['session'])
+    return here_line(row, boot)
+
+
+def here_text(row, pane):
+    """`cosmos-orbit here`: the session the restart cut off in this pane, and the command that takes it up."""
+    if not pane:
+        return 'Not in a cmux or tmux pane: there is no pane to look up (--pane PANE names one).'
+    if not row:
+        return ('Nothing to take up in pane %s: no session was cut off here by the restart, or a session has started '
+                'here since.' % pane)
+    lines = ['Cut off here (pane %s) by the restart: %s session %s' % (
+        pane, 'Codex' if row['host'] == 'codex' else 'Claude Code', row['session']),
+        '  last worked %s · %s' % (row['last_local'], _home(row['folder']) or 'folder unknown')]
+    what = _what(row)
+    if what:
+        lines.append('  doing: ' + what)
+    label, step = _next(row)
+    if step and step != what:
+        lines.append('  %s: %s' % ('latest request' if label == 'latest' else 'next', step))
+    lines.append('  $ ' + row['resume'])
+    return '\n'.join(lines)
+
+
+def korean_locale(env=None):
+    env = os.environ if env is None else env
+    for key in ('LC_ALL', 'LC_MESSAGES', 'LANG'):
+        if env.get(key):
+            return env[key].lower().startswith('ko')
+    return False
+
+
+def shell_lines(row, korean):
+    """`cosmos-orbit here --shell`: the session, the folder it started in, what it was doing, the question."""
+    what = _what(row) or _home(row['folder']) or row['session'][:8]
+    host = 'Codex' if row['host'] == 'codex' else 'Claude Code'
+    if korean:
+        said = 'Orbit: 재부팅 전에 이 창에서 하던 %s 세션 (%s 마지막 작업) — %s' % (host, row['last_local'][5:], what)
+        ask = '이어서 열까요? [Y/n]'
+    else:
+        said = 'Orbit: before the restart this pane ran a %s session (last worked %s) — %s' % (host, row['last_local'][5:], what)
+        ask = 'Take it up again? [Y/n]'
+    return '\n'.join([row['session'], row['folder'] or '', _one(said, 220), ask])
+
+
+# A plain interactive `claude` or `codex` (flags only) in a pane the restart cut a session off in asks first. A
+# prompt, a subcommand, a flag with a value, a session flag or no terminal on stdin goes straight to the CLI.
+SHELL_SCRIPT = r'''# Cosmos Orbit: after a restart, `claude` or `codex` in a terminal pane asks whether to take up the session the
+# restart cut off there (`cosmos-orbit here`). ORBIT_TAKE_UP=off turns the question off.
+__orbit_take_up() {
+  local host="$1" arg found sid folder said ask answer
+  shift
+  for arg in "$@"; do
+    case "$arg" in
+      -h|--help|-v|-V|--version) command "$host" "$@"; return ;;
+      -r|-c|-p|--resume|--resume=*|--continue|--print|--session-id|--session-id=*|--fork-session|--from-pr|--from-pr=*)
+        if [ "$host" = claude ]; then command "$host" "$@"; return; fi ;;
+      -*) ;;
+      *) command "$host" "$@"; return ;;
+    esac
+  done
+  if [ "${ORBIT_TAKE_UP:-}" != off ] && [ -t 0 ] && [ -t 1 ] && command -v cosmos-orbit >/dev/null 2>&1; then
+    found=$(command cosmos-orbit here --host "$host" --shell 2>/dev/null) || found=
+  fi
+  if [ -z "$found" ]; then
+    command "$host" "$@"; return
+  fi
+  sid=$(printf '%s\n' "$found" | sed -n 1p)
+  folder=$(printf '%s\n' "$found" | sed -n 2p)
+  said=$(printf '%s\n' "$found" | sed -n 3p)
+  ask=$(printf '%s\n' "$found" | sed -n 4p)
+  printf '%s\n%s ' "$said" "$ask"
+  read -r answer
+  case "$answer" in
+    n|N|no|No|NO|아니*|ㄴ*) ORBIT_TAKE_UP=declined command "$host" "$@"; return ;;
+  esac
+  if [ "$host" = codex ]; then
+    (if [ -n "$folder" ]; then cd "$folder" 2>/dev/null; fi; command codex resume "$sid" "$@")
+  else
+    (if [ -n "$folder" ]; then cd "$folder" 2>/dev/null; fi; command claude --resume "$sid" "$@")
+  fi
+}
+function claude { __orbit_take_up claude "$@"; }
+function codex { __orbit_take_up codex "$@"; }
+'''
+SHELL_FILE = 'take-up.sh'
+RC_BEGIN = '# >>> cosmos-orbit take-up >>>'
+RC_END = '# <<< cosmos-orbit take-up <<<'
+RC_FILES = {'zsh': '.zshrc', 'bash': '.bashrc'}
+
+
+def _rc(shell, home=None):
+    shell = shell or os.path.basename(os.environ.get('SHELL') or '') or 'zsh'
+    if shell not in RC_FILES:
+        raise ValueError('shell-init knows zsh and bash, not %s' % shell)
+    return shell, Path(home or os.path.expanduser('~')) / RC_FILES[shell]
+
+
+def _without_block(text):
+    start, end = text.find(RC_BEGIN), text.find(RC_END)
+    if start < 0 or end < start:
+        return text
+    end += len(RC_END)
+    if text[end:end + 1] == '\n':
+        end += 1
+    return text[:start] + text[end:]
+
+
+def _write_rc(rc, before, after):
+    """Writes the shell's startup file when it changes, keeping the old one beside it."""
+    if before == after:
+        return False
+    if rc.exists():
+        stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+        rc.with_name(rc.name + '.bak-orbit-' + stamp).write_text(before, encoding='utf-8')
+    rc.write_text(after, encoding='utf-8')
+    return True
+
+
+def install_shell(store, shell=None, home=None):
+    """`cosmos-orbit shell-init --install`: the script under Orbit's home, and one sourcing block in the shell's rc."""
+    shell, rc = _rc(shell, home)
+    script = Path(store.home) / 'shell' / SHELL_FILE
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(SHELL_SCRIPT, encoding='utf-8')
+    before = rc.read_text(encoding='utf-8') if rc.exists() else ''
+    block = '%s\n[ -r %s ] && . %s\n%s\n' % (RC_BEGIN, shlex.quote(str(script)), shlex.quote(str(script)), RC_END)
+    old = _block_of(before)
+    after = before.replace(old, block, 1) if old else \
+        before + ('\n' if before and not before.endswith('\n') else '') + block
+    changed = _write_rc(rc, before, after)
+    return {'shell': shell, 'script': str(script), 'rc': str(rc), 'changed': changed,
+            'next': 'open a new shell, or: . %s' % shlex.quote(str(script))}
+
+
+def _block_of(text):
+    start = text.find(RC_BEGIN)
+    end = text.find(RC_END, start)
+    if start < 0 or end < 0:
+        return ''
+    end += len(RC_END)
+    return text[start:end + (1 if text[end:end + 1] == '\n' else 0)]
+
+
+def uninstall_shell(store, shell=None, home=None):
+    shell, rc = _rc(shell, home)
+    before = rc.read_text(encoding='utf-8') if rc.exists() else ''
+    changed = _write_rc(rc, before, _without_block(before))
+    return {'shell': shell, 'rc': str(rc), 'changed': changed}
