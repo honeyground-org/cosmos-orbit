@@ -32,6 +32,13 @@ fake speech engine; nothing is said aloud and no real screen moves.
    silence while it wakes; stopped when it is taken out (not read to the room) or a microphone opens; a queued reading
    waits for the microphone; a stuck engine is stopped; controls: the speakers, another engine, an earphone put in,
    a microphone open since before, nothing readable
+⑭ Claude Code's /voice hold/tap (and on/off, with Claude named) said to Orbit ("보이스 탭으로 바꿔 줘", "보이스 홀드로",
+   "voice tap", "클로드 보이스 꺼"): written as Claude Code's own /voice writes it — voice.mode and voice.enabled,
+   voiceEnabled with them — every other key kept in order, the permissions kept, one atomic replace (no temporary file
+   left, a symlink kept), nothing written when already so; a project's or a policy's voice setting that overrides it is
+   named and said; through the real prompt hook the change is made, blocked from the model and said; controls: work
+   for the model ("보이스 탭 컴포넌트 만들어 줘", "음성 탭을 추가해 줘"), Orbit's own "보이스 꺼", an unreadable settings file
+   (left untouched), Orbit's own voice turned off (nothing said)
 """
 import json
 import os
@@ -815,6 +822,137 @@ if sys.platform == 'darwin':
         added = seconds_of(lead_file) - seconds_of(plain_file)
         check('⑬ real: macOS say with %s honors the lead-in (adds %.2f s, reads no command aloud)' % (yuna, added),
               0.45 <= added <= 1.0, added)
+
+# ⑭ Claude Code's /voice hold/tap said to Orbit (the user, 2026-12-03: "Claude Code /voice의 hold/tap도 -> 말로 바꿀수
+# 있도록 해줘")
+for said, want in (('보이스 탭으로', 'tap'), ('보이스 탭으로 바꿔 줘', 'tap'), ('보이스 모드 탭으로 바꿔줘.', 'tap'),
+                   ('보이스를 탭 모드로 해 줘', 'tap'), ('음, 보이스, 탭으로.', 'tap'), ('보이스 텝으로 바꿔줘요', 'tap'),
+                   ('보이스 홀드로', 'hold'), ('음성 모드 홀드로 바꿔 주세요', 'hold'), ('voice tap', 'tap'),
+                   ('Voice hold.', 'hold'), ('클로드 보이스 꺼', 'off'), ('클로드 보이스 켜 줘', 'on'),
+                   ('claude voice off', 'off'), ('클로드 코드 보이스 탭으로', 'tap')):
+    check('⑭ "%s" asks Claude Code\'s /voice for %s' % (said, want), voice.claude_control(said) == want,
+          voice.claude_control(said))
+for said in ('보이스 탭 컴포넌트 만들어 줘', '음성 탭을 추가해 줘', '음성 탭으로 이동해 줘', '탭으로 바꿔 줘', '보이스 꺼',
+             '보이스 켜', '이 함수를 홀드로 바꿔 줘', '보이스 탭으로 바꾸는 코드를 짜 줘'):
+    check('⑭ control: "%s" is not for Claude Code\'s /voice' % said, voice.claude_control(said) is None,
+          voice.claude_control(said))
+check('⑭ control: "보이스 꺼" stays Orbit\'s own switch (Claude is not named)', voice.control('보이스 꺼') == 'off')
+
+claude_cfg = WORK / 'claude-mode'
+claude_cfg.mkdir()
+cfg_file = claude_cfg / 'settings.json'
+original = {'theme': 'dark', 'hooks': {'Stop': [{'hooks': [{'type': 'command', 'command': 'orbit hook stop'}]}]},
+            'env': {'A': '1'}, 'voiceEnabled': True, 'voice': {'enabled': True, 'mode': 'hold', 'autoSubmit': True},
+            'model': 'opus'}
+cfg_file.write_text(json.dumps(original, indent=2))
+os.chmod(cfg_file, 0o600)
+cenv = dict(plain, CLAUDE_CONFIG_DIR=str(claude_cfg))
+
+
+def cfg():
+    return json.loads(cfg_file.read_text())
+
+
+result = voice.set_claude_voice('tap', cenv)
+data = cfg()
+check('⑭ tap: voice.mode tap and on, as Claude Code\'s /voice tap writes it',
+      data['voice'] == {'enabled': True, 'mode': 'tap', 'autoSubmit': True} and data['voiceEnabled'] is True
+      and result['changed'], data)
+check('⑭ every other key kept, in its order', list(data) == list(original)
+      and all(data[k] == original[k] for k in ('theme', 'hooks', 'env', 'model')), data)
+check('⑭ the file keeps its permissions (0600)', cfg_file.stat().st_mode & 0o777 == 0o600, oct(cfg_file.stat().st_mode))
+check('⑭ one atomic replace: no temporary file left beside it', sorted(p.name for p in claude_cfg.iterdir())
+      == ['settings.json'], list(claude_cfg.iterdir()))
+check('⑭ Claude Code reads tap from the user\'s settings', voice.claude_voice_mode(cenv) == ('tap', str(cfg_file)),
+      voice.claude_voice_mode(cenv))
+stamp = cfg_file.stat().st_mtime_ns
+time.sleep(0.02)
+result = voice.set_claude_voice('tap', cenv)
+check('⑭ control: already tap writes nothing', not result['changed'] and cfg_file.stat().st_mtime_ns == stamp, result)
+result = voice.set_claude_voice('off', cenv)
+check('⑭ off: off with the mode kept (as /voice off), voiceEnabled with it',
+      cfg()['voice'] == {'enabled': False, 'mode': 'tap', 'autoSubmit': True} and cfg()['voiceEnabled'] is False
+      and voice.claude_voice(cenv)[0] is False, cfg())
+result = voice.set_claude_voice('on', cenv)
+check('⑭ on: on again with the mode it had (tap)', cfg()['voice']['enabled'] is True and cfg()['voice']['mode'] == 'tap'
+      and cfg()['voiceEnabled'] is True, cfg())
+result = voice.set_claude_voice('hold', cenv)
+check('⑭ hold: back to hold', voice.claude_voice_mode(cenv)[0] == 'hold' and result['changed'], result)
+none_cfg = WORK / 'claude-none'
+result = voice.set_claude_voice('on', dict(plain, CLAUDE_CONFIG_DIR=str(none_cfg)))
+check('⑭ on with no settings file yet: the file is made, hold', json.loads((none_cfg / 'settings.json').read_text())
+      == {'voiceEnabled': True, 'voice': {'enabled': True, 'mode': 'hold'}})
+dotfiles = WORK / 'dotfiles'
+dotfiles.mkdir()
+(dotfiles / 'claude.json').write_text(json.dumps({'theme': 'light'}))
+link_cfg = WORK / 'claude-link'
+link_cfg.mkdir()
+(link_cfg / 'settings.json').symlink_to(dotfiles / 'claude.json')
+voice.set_claude_voice('tap', dict(plain, CLAUDE_CONFIG_DIR=str(link_cfg)))
+check('⑭ through a symlink: the link stays, the file it points to changes', (link_cfg / 'settings.json').is_symlink()
+      and json.loads((dotfiles / 'claude.json').read_text()) == {'theme': 'light', 'voiceEnabled': True,
+                                                               'voice': {'enabled': True, 'mode': 'tap'}})
+bad_cfg = WORK / 'claude-bad'
+bad_cfg.mkdir()
+(bad_cfg / 'settings.json').write_text('{"voice": {"enabled": true,')
+try:
+    voice.set_claude_voice('tap', dict(plain, CLAUDE_CONFIG_DIR=str(bad_cfg)))
+    refused = False
+except ValueError:
+    refused = True
+check('⑭ control: a settings file that is not JSON is refused and left as it is', refused
+      and (bad_cfg / 'settings.json').read_text() == '{"voice": {"enabled": true,')
+held = WORK / 'project-hold'
+(held / '.claude').mkdir(parents=True)
+(held / '.claude' / 'settings.json').write_text(json.dumps({'voice': {'mode': 'hold'}}))
+result = voice.set_claude_voice('tap', cenv, cwd=str(held))
+check("⑭ a project that keeps hold is named: here it stays hold", result['overridden_by']
+      == str(held / '.claude' / 'settings.json') and result['here']['mode'] == 'hold' and cfg()['voice']['mode'] == 'tap',
+      result)
+check('⑭ ... and said', '이 프로젝트 설정이 홀드로 정해' in voice.said_for_claude(result), voice.said_for_claude(result))
+result = voice.set_claude_voice('tap', cenv, cwd=str(WORK))
+check('⑭ control: a folder without its own voice setting overrides nothing', result['overridden_by'] is None, result)
+muted = WORK / 'project-off'
+(muted / '.claude').mkdir(parents=True)
+(muted / '.claude' / 'settings.local.json').write_text(json.dumps({'voice': {'enabled': False}}))
+result = voice.set_claude_voice('hold', cenv, cwd=str(muted))
+check("⑭ a project that turns it off is named: here it stays off", result['overridden_by']
+      == str(muted / '.claude' / 'settings.local.json') and result['here']['enabled'] is False, result)
+voice.POLICY_FILES[0].write_text(json.dumps({'voice': {'mode': 'hold'}}))
+result = voice.set_claude_voice('tap', cenv)
+check("⑭ a managed policy's mode is named", result['overridden_by'] == str(voice.POLICY_FILES[0]), result)
+voice.POLICY_FILES[0].unlink()
+
+voice.set_claude_voice('hold', cenv)
+hook_env = cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli', CLAUDE_CONFIG_DIR=str(claude_cfg))
+reset_logs()
+done = hook('prompt', {'session_id': 'v-1', 'cwd': str(WORK), 'prompt': '보이스 탭으로 바꿔 줘'}, hook_env)
+out = json.loads(done.stdout or '{}')
+check('⑭ through the prompt hook: "보이스 탭으로 바꿔 줘" is answered by Orbit (blocked) and Claude Code reads tap',
+      out.get('decision') == 'block' and voice.claude_voice_mode(cenv)[0] == 'tap'
+      and cfg()['theme'] == 'dark' and cfg()['hooks'] == original['hooks'], (done.stdout, done.stderr[-300:], cfg()))
+said = heard(1)
+check('⑭ the change is said', said and said[0].startswith('클로드 보이스를 탭으로 바꿨어요'), said)
+reset_logs()
+done = hook('prompt', {'session_id': 'v-1', 'cwd': str(WORK), 'prompt': '보이스 탭 컴포넌트를 만들어 줘'}, hook_env)
+check('⑭ control: work for the model is not blocked and changes nothing', '"block"' not in done.stdout
+      and voice.claude_voice_mode(cenv)[0] == 'tap' and quiet(1.5), (done.stdout, cfg()))
+reset_logs()
+done = hook('prompt', {'session_id': 'v-1', 'cwd': str(WORK), 'prompt': 'voice hold'}, hook_env)
+said = heard(1)
+check('⑭ "voice hold" is answered in English', json.loads(done.stdout or '{}').get('decision') == 'block'
+      and voice.claude_voice_mode(cenv)[0] == 'hold' and said and said[0].startswith("Claude Code's voice is hold"), said)
+voice.configure(store, 'global', mode='off')
+reset_logs()
+done = hook('prompt', {'session_id': 'v-1', 'cwd': str(WORK), 'prompt': '보이스 탭으로'}, hook_env)
+check("⑭ control: with Orbit's own voice turned off the change is made but nothing is said",
+      json.loads(done.stdout or '{}').get('decision') == 'block' and voice.claude_voice_mode(cenv)[0] == 'tap'
+      and quiet(1.5), done.stdout)
+voice.configure(store, 'global', reset=True)
+cli = subprocess.run([sys.executable, '-m', 'harness.cli', '--home', str(home), 'voice', 'claude', 'hold'],
+                     capture_output=True, text=True, timeout=60, env=dict(hook_env, PYTHONPATH=str(ROOT)), cwd=str(WORK))
+check('⑭ cosmos-orbit voice claude hold sets it from the shell', cli.returncode == 0
+      and voice.claude_voice_mode(cenv)[0] == 'hold' and '"changed": true' in cli.stdout, (cli.stdout, cli.stderr[-300:]))
 
 store.close()
 fresh.close()

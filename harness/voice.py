@@ -9,7 +9,11 @@ turned on, says nothing. That is the switch "auto", built in: "cosmos-orbit voic
 --global) overrides it, "voice auto" follows /voice again ("voice reset" removes a scope's own setting), and a prompt
 that only says so ("올빗 음성 꺼/켜/자동") sets it for every session. The switch decides only what you hear, at each
 event (the user: "음성을 말하는 것과 듣는 것은 다르잖아"): what you say is written by /voice under its own setting, which
-Orbit never changes. At the end of a turn (the Stop hook, when Orbit lets the turn end):
+Orbit changes only when you ask it to (the user, 2026-12-03: "Claude Code /voice의 hold/tap도 -> 말로 바꿀수 있도록
+해줘"): a prompt that only says "보이스 탭으로", "보이스 홀드로", "클로드 보이스 꺼/켜" (or `cosmos-orbit voice claude
+tap|hold|off|on`) writes what Claude Code's own "/voice tap|hold|off" writes to the user's settings, every other key
+kept, in one atomic replace; every running Claude Code takes it at the next key press (its settings watcher reloads
+the file), and a project's or a policy's voice setting that overrides it is said. At the end of a turn (the Stop hook, when Orbit lets the turn end):
   - the session you are looking at (in cmux: the pane the keyboard is in; outside cmux, always) says it is done and
     its conclusion, or, when the answer ends with a question to you, the question (headline); code, tables, links
     and paths are never read;
@@ -54,6 +58,7 @@ SESSION_KEY = 'voice_session:'
 BUILT_IN = {'mode': 'auto', 'sentences': 3}     # auto: said while Claude Code's /voice is on; unset /voice: silent
 MODES = ('on', 'off', 'auto')
 CLAUDE_VOICE = 'claude /voice'
+CLAUDE_MODES = ('hold', 'tap')                  # Claude Code 2.1.335 settings.voice.mode; hold when unset
 POLICY_FILES = (Path('/Library/Application Support/ClaudeCode/managed-settings.json'),
                 Path('/etc/claude-code/managed-settings.json'))
 MAX_CHARS = 400
@@ -104,6 +109,37 @@ def _voice_setting(path):
     return value if isinstance(value, bool) else None
 
 
+def _voice_mode(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    section = data.get('voice') if isinstance(data, dict) else None
+    value = section.get('mode') if isinstance(section, dict) else None
+    return value if value in CLAUDE_MODES else None
+
+
+def claude_settings_file(environ=None):
+    env = os.environ if environ is None else environ
+    return Path(env.get('CLAUDE_CONFIG_DIR') or Path(env.get('HOME') or Path.home()) / '.claude').expanduser() \
+        / 'settings.json'
+
+
+def claude_voice_mode(environ=None, cwd=None):
+    """Claude Code's hold or tap as it reads it (settings.voice.mode, "hold" when unset): (mode, the file that said
+    so or None). A managed policy wins, then the project's settings.local.json, its settings.json, the user's."""
+    env = os.environ if environ is None else environ
+    project = env.get('CLAUDE_PROJECT_DIR') or cwd
+    places = list(POLICY_FILES)
+    if project:
+        places += [Path(project) / '.claude' / name for name in ('settings.local.json', 'settings.json')]
+    for path in places + [claude_settings_file(env)]:
+        value = _voice_mode(path)
+        if value:
+            return value, str(path)
+    return 'hold', None
+
+
 def claude_voice(environ=None, cwd=None):
     """Claude Code's /voice as Claude Code reads it: (True, False or None, the file that said so).
 
@@ -117,9 +153,8 @@ def claude_voice(environ=None, cwd=None):
         if _voice_setting(path) is False:
             return False, str(path)
     project = env.get('CLAUDE_PROJECT_DIR') or cwd
-    config = Path(env.get('CLAUDE_CONFIG_DIR') or Path(env.get('HOME') or Path.home()) / '.claude').expanduser()
     places = [Path(project) / '.claude' / name for name in ('settings.local.json', 'settings.json')] if project else []
-    for path in places + [config / 'settings.json']:
+    for path in places + [claude_settings_file(env)]:
         value = _voice_setting(path)
         if value is not None:
             return value, str(path)
@@ -148,6 +183,7 @@ def effective(store, session=None, environ=None, data=None, cwd=None):
     from .voice_engines import selected
     return {'mode': value, 'mode_source': source, 'setting': setting, 'setting_source': set_by,
             'claude_voice': {True: 'on', False: 'off'}.get(heard, 'unset'), 'claude_voice_file': said_by,
+            'claude_voice_mode': claude_voice_mode(env, cwd)[0],
             'tts': selected(section, 'tts'), 'stt': selected(section, 'stt'),
             'voice': str(section.get('voice') or '').strip() or None,
             'sentences': sentences_value(section.get('sentences')) or BUILT_IN['sentences'], 'engine': engine(env)}
@@ -622,6 +658,9 @@ def on_prompt(store, payload):
     """The prompt hook's part (the user, 2026-12-03: "이 기능도 온오프를 자유롭게 할 수 있어야 해"): "올빗 음성 꺼/켜/자동"
     sets Orbit's voice for every session (as `cosmos-orbit voice off|on|auto --global` does), says so, and the prompt
     goes no further. None for any other prompt."""
+    claude = claude_control(payload.get('prompt'))
+    if claude:
+        return on_claude_prompt(store, payload, claude)
     want = control(payload.get('prompt'))
     if not want:
         return None
@@ -631,6 +670,154 @@ def on_prompt(store, payload):
     state = effective(store, session, cwd=payload.get('cwd'))
     return {'decision': 'block', 'reason': 'Orbit: voice %s for every session; here it is now %s (%s).'
             % (want, state['mode'], state['mode_source'])}
+
+
+CLAUDE_CONTROL = re.compile(
+    r'^\s*(?:음+[,.]?\s*)?(?P<who>(?:클로드|claude)\s*(?:코드|code)?\s*(?:의\s*)?[,.]?\s*)?/?'
+    r'(?:보이스|voice|음성)\s*[,.]?\s*(?:(?:모드|방식|mode)\s*)?(?:를|을|은|는)?\s*'
+    r'(?P<verb>탭|텝|tap|홀드|hold|꺼라|꺼|끄기|끄|off|켜라|켜기|켜|on)\s*'
+    r'(?:(?:모드|방식|mode)\s*)?(?:으로|로)?\s*'
+    r'(?:(?:바꿔|바꾸어|바꿔서|변경해|전환해|설정해|해|돌려)\s*)?(?:줘요|줘|주세요|줄래|요)?\s*[.!?。]*\s*$', re.I)
+CLAUDE_VERBS = {'탭': 'tap', '텝': 'tap', 'tap': 'tap', '홀드': 'hold', 'hold': 'hold', '꺼라': 'off', '꺼': 'off',
+                '끄기': 'off', '끄': 'off', 'off': 'off', '켜라': 'on', '켜기': 'on', '켜': 'on', 'on': 'on'}
+CLAUDE_NAMES = {'tap': ('탭', 'tap'), 'hold': ('홀드', 'hold')}
+
+
+def claude_control(text):
+    """'hold', 'tap', 'on' or 'off' for a prompt that only asks that of Claude Code's /voice ("보이스 탭으로 바꿔 줘",
+    "보이스 홀드로", "voice tap", "클로드 보이스 꺼"), else None. Turning it on or off needs Claude named ("보이스 꺼" is
+    Orbit's own switch, control()); a prompt about anything else goes on to the model ("보이스 탭 컴포넌트 만들어 줘",
+    "음성 탭을 추가해 줘")."""
+    match = CLAUDE_CONTROL.match(str(text or ''))
+    if not match:
+        return None
+    want = CLAUDE_VERBS[match.group('verb').lower()]
+    if want in ('on', 'off') and not match.group('who'):
+        return None
+    return want
+
+
+def _write_json_atomic(path, data):
+    """Replace path with data in one rename (a reader never sees half a file), its permissions kept; through a
+    symlink the file it points to is replaced, so the link stays."""
+    import tempfile
+    target = Path(os.path.realpath(path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    mode = target.stat().st_mode & 0o777 if target.exists() else 0o600
+    handle, temporary = tempfile.mkstemp(prefix='.' + target.name + '.', suffix='.orbit-tmp', dir=str(target.parent))
+    try:
+        with os.fdopen(handle, 'w', encoding='utf-8') as out:
+            json.dump(data, out, indent=2, ensure_ascii=False)
+            out.write('\n')
+            out.flush()
+            os.fsync(out.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, str(target))
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def set_claude_voice(want, environ=None, cwd=None):
+    """What Claude Code's "/voice tap|hold|off" (and "/voice" to turn it on) writes to the user's settings, written by
+    Orbit: hold or tap turns it on with that mode, on keeps the mode (hold when there was none), off keeps the mode;
+    voiceEnabled follows. Every other key is kept and the file is replaced atomically; a file that cannot be read as a
+    JSON object is left alone (ValueError). Returns what changed and what this folder's Claude Code now reads (a
+    project's or a policy's voice setting overrides the user's)."""
+    if want not in ('hold', 'tap', 'on', 'off'):
+        raise ValueError("Claude Code's voice is hold, tap, on or off")
+    env = os.environ if environ is None else environ
+    path = claude_settings_file(env)
+    data = {}
+    if path.exists():
+        raw = path.read_text(encoding='utf-8')
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except ValueError as error:
+            raise ValueError('%s is not valid JSON (%s); left as it is' % (path, error))
+        if not isinstance(data, dict):
+            raise ValueError('%s does not hold a JSON object; left as it is' % path)
+    section = data.get('voice') if isinstance(data.get('voice'), dict) else {}
+    before = {'enabled': section.get('enabled', data.get('voiceEnabled')) is True,
+              'mode': section.get('mode') if section.get('mode') in CLAUDE_MODES else None}
+    enabled = want != 'off'
+    mode = want if want in CLAUDE_MODES else (before['mode'] or ('hold' if enabled else None))
+    after = dict(section, enabled=enabled)
+    if mode:
+        after['mode'] = mode
+    changed = after != data.get('voice') or data.get('voiceEnabled') is not enabled
+    if changed:
+        data['voiceEnabled'] = enabled
+        data['voice'] = after
+        _write_json_atomic(path, data)
+    heard, heard_from = claude_voice(env, cwd)
+    reads, reads_from = claude_voice_mode(env, cwd)
+    user_file = str(path)
+    overridden = [where for where, own in ((heard_from, heard is enabled), (reads_from, not enabled or reads == mode))
+                  if where and where != user_file and not own]
+    return {'claude_voice': want, 'changed': changed, 'file': user_file, 'enabled': enabled, 'mode': mode,
+            'before': before, 'here': {'enabled': heard is True, 'mode': reads},
+            'overridden_by': overridden[0] if overridden else None}
+
+
+def said_for_claude(result, english=False):
+    """The one line said after a change of Claude Code's /voice."""
+    mode = result['mode']
+    if english:
+        line = {'off': "Claude Code's voice is off."}.get(result['claude_voice']) or (
+            "Claude Code's voice is %s: %s." % (mode, 'tap space to start, tap again to stop and send' if mode == 'tap'
+                                                  else 'hold space while you speak'))
+        if not result['changed']:
+            line = "Claude Code's voice was already %s." % ('off' if not result['enabled'] else mode)
+        if result['overridden_by']:
+            line += " This project's settings keep it %s here." % (
+                'off' if not result['here']['enabled'] else result['here']['mode'])
+        return line
+    name = CLAUDE_NAMES.get(mode, (mode,))[0] if mode else ''
+    if not result['changed']:
+        line = '클로드 보이스는 이미 %s.' % ('꺼져 있어요' if not result['enabled'] else name + '예요')
+    elif result['claude_voice'] == 'off':
+        line = '클로드 보이스를 껐어요.'
+    elif mode == 'tap':
+        line = '클로드 보이스를 탭으로 바꿨어요. 스페이스를 한 번 누르면 듣고, 다시 누르면 멈추고 보내요.'
+    else:
+        line = '클로드 보이스를 %s로 %s. 스페이스를 누르고 있는 동안 들어요.' % (
+            name, '켰어요' if result['claude_voice'] == 'on' else '바꿨어요')
+    if result['overridden_by']:
+        here = result['here']
+        line += ' 다만 이 프로젝트 설정이 %s 두어서, 여기서는 그대로예요.' % (
+            '꺼' if not here['enabled'] else CLAUDE_NAMES.get(here['mode'], (here['mode'],))[0] + '로 정해')
+    return line
+
+
+def on_claude_prompt(store, payload, want):
+    """"보이스 탭으로" and the like (claude_control): Claude Code's /voice set as asked, the change said (unless Orbit's
+    own voice was turned off: then nothing is said), and the prompt goes no further."""
+    session = payload.get('session_id')
+    cwd = payload.get('cwd')
+    try:
+        result = set_claude_voice(want, cwd=cwd)
+    except (OSError, ValueError) as error:
+        return {'decision': 'block', 'reason': "Orbit: Claude Code's /voice was not changed: %s" % error}
+    english = not HANGUL.search(str(payload.get('prompt') or ''))
+    line = said_for_claude(result, english)
+    if effective(store, session, cwd=cwd)['setting'] != 'off':
+        announce(store, line, session, force=True)
+    here = result['here']
+    reason = ("Orbit: Claude Code's /voice is now %s in %s (voice.mode, voiceEnabled; every other key kept); every "
+              "running Claude Code takes it at the next key press." % (
+                  result['mode'] if result['enabled'] else 'off', result['file']))
+    if not result['changed']:
+        reason = "Orbit: Claude Code's /voice was already %s (%s); nothing written." % (
+            result['mode'] if result['enabled'] else 'off', result['file'])
+    if result['overridden_by']:
+        reason += ' Here %s overrides it: %s.' % (result['overridden_by'],
+                                                  here['mode'] if here['enabled'] else 'off')
+    return {'decision': 'block', 'reason': reason + ' ' + line}
 
 
 def configure(store, scope, session=None, mode=None, voice=None, sentences=None, reset=False):
