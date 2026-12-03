@@ -1145,13 +1145,22 @@ are looking ("루미 위젯 세션이 오류로 멈췄어요"). One voice at a t
 run says nothing, and nothing is said from a turn Orbit sends back.
 
 Hearing and speaking are separate. The switch decides only what you hear, and it is read at each event; what you say
-is written by Claude Code's `/voice` under its own setting, which Orbit never changes. With nothing set the switch is
+is written by Claude Code's `/voice` under its own setting, which Orbit changes only when you ask. With nothing set the switch is
 `auto`: events are heard while `/voice` is on. `cosmos-orbit voice off --global` keeps Orbit quiet while `/voice` is
 on (`ORBIT_VOICE=off` for one terminal), `voice on --global` speaks without `/voice` (Codex alone), `voice auto
 --global` follows `/voice` again (`voice reset` removes a scope's own setting), and `voice status` shows the setting
 and what decides now (`setting`, `mode`, `mode_source`). A prompt that only says so, typed or dictated, sets it for
 every session and is answered aloud instead of reaching the model: "올빗 음성 꺼 줘", "올빗 음성 켜", "음성 자동으로";
 "음성 파일 꺼내 줘", or a longer request that mentions it, goes on to the model.
+
+Claude Code's own `/voice` can be changed the same way: "보이스 탭으로" (tap space to start, tap again to stop and send),
+"보이스 홀드로" (hold space while you speak), "클로드 보이스 꺼" / "클로드 보이스 켜" ("voice tap", "voice hold", "claude voice
+off" in English), or `cosmos-orbit voice claude tap|hold|off|on` (no argument: how it is set now). Orbit writes what
+`/voice tap|hold|off` writes to your user settings (`voice.mode`, `voice.enabled`, `voiceEnabled`), every other key
+kept, in one atomic replace; every running Claude Code reloads the file and takes it at the next key press (measured
+on Claude Code 2.1.335: the change is picked up in about 2 seconds). When a project's or a managed policy's voice
+setting overrides yours, Orbit says so. "보이스 꺼" alone stays Orbit's own switch, and "보이스 탭 컴포넌트 만들어 줘" goes on
+to the model.
 
 Orbit reads with macOS `say` (espeak-ng or espeak elsewhere) until you install another engine; nothing more comes with
 the install. `cosmos-orbit voice engines` lists them (kind, installed, size, whether it sends anything out); `voice

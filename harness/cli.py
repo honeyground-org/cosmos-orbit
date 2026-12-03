@@ -140,11 +140,14 @@ def main(argv=None):
     voice_cmd = sub.add_parser('voice', help='Orbit\'s voice: events said aloud (done, waiting for you, stopped by an '
                                               'error, a move); what you hear, not what you say. on | off | auto (built in: while Claude Code\'s /voice is '
                                               'on) | reset | status | stop | say TEXT | engines | install NAME | use NAME '
-                                              '| remove NAME [--session [ID] | --global] [--voice NAME] [--sentences N] '
-                                              '[--allow-remote]')
+                                              '| remove NAME | claude [hold|tap|on|off] [--session [ID] | --global] '
+                                              '[--voice NAME] [--sentences N] [--allow-remote]. "claude tap|hold|off|on" '
+                                              'sets Claude Code\'s own /voice (what you say) as "/voice tap|hold|off" '
+                                              'does, also said as "보이스 탭으로", "보이스 홀드로", "클로드 보이스 꺼"')
     voice_cmd.add_argument('action', nargs='?', choices=('on', 'off', 'auto', 'reset', 'status', 'stop', 'say', 'engines',
-                                                         'install', 'use', 'remove'))
-    voice_cmd.add_argument('text', nargs='?', help='say: the words to read now; install, use, remove: the engine')
+                                                         'install', 'use', 'remove', 'claude'))
+    voice_cmd.add_argument('text', nargs='?', help='say: the words to read now; install, use, remove: the engine; '
+                           'claude: hold, tap, on or off (none: how Claude Code\'s /voice is set)')
     voice_cmd.add_argument('--allow-remote', action='store_true', help='install or use an engine that sends what it '
                            'reads out of this machine (edge)')
     voice_cmd.add_argument('--session', nargs='?', const='', default=None, metavar='ID',
@@ -952,6 +955,16 @@ def main(argv=None):
                     result = voice_engines.select(store, args.text, args.allow_remote)
                 else:
                     result = voice_engines.remove(store, args.text)
+            elif args.action == 'claude':
+                if args.text:
+                    result = voice.set_claude_voice(args.text.strip().lower(), cwd=os.getcwd())
+                    result['said'] = voice.said_for_claude(result)
+                else:
+                    heard, heard_from = voice.claude_voice(cwd=os.getcwd())
+                    mode, mode_from = voice.claude_voice_mode(cwd=os.getcwd())
+                    result = {'claude_voice': {True: 'on', False: 'off'}.get(heard, 'unset'), 'file': heard_from,
+                              'mode': mode, 'mode_file': mode_from,
+                              'set': 'cosmos-orbit voice claude hold|tap|on|off (or say "보이스 탭으로")'}
             elif args.action == 'stop':
                 result = {'stopped': voice.stop(store.home, session if args.session is not None else None)}
             elif args.action == 'say':
