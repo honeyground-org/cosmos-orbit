@@ -59,6 +59,35 @@ def _read_route_key(name, clipboard=False):
     return getpass.getpass('Key for route %s (not shown): ' % name)
 
 
+
+def _voice_prompt(store, payload, host):
+    """Before Orbit's own prompt hook: new input stops what this session was reading aloud, and a prompt that only
+    asks to move to another session moves there and goes no further (voice.py, go.py). Only from the host's hook
+    process, so nothing in-process (a test calling attach.handle) speaks or moves a screen. Never raises."""
+    from .attach import hook_log
+    try:
+        from .voice import hook_prompt
+        hook_prompt(store, payload)
+    except Exception as error:  # noqa: BLE001 - never at the cost of the hook
+        hook_log(store, 'voice stop skipped: ' + repr(error)[:200])
+    try:
+        from . import go, voice
+        session = payload.get('session_id')
+        return go.on_prompt(store, payload, host, speak=lambda text: voice.announce(store, text, session))
+    except Exception as error:  # noqa: BLE001
+        hook_log(store, 'move skipped: ' + repr(error)[:200])
+        return None
+
+
+def _voice_stop(store, payload, host, output):
+    """After Orbit's own Stop hook: the turn's answer read aloud when Orbit let the turn end (voice.py)."""
+    from .attach import hook_log
+    try:
+        from .voice import hook_stop
+        hook_stop(store, payload, host, output)
+    except Exception as error:  # noqa: BLE001 - never at the cost of the hook
+        hook_log(store, 'voice skipped: ' + repr(error)[:200])
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='cosmos-orbit', description='Keep a native CLI task on goal, recover interruptions and verify its conclusion')
     parser.add_argument('--home', help='Private task store')
@@ -91,6 +120,19 @@ def main(argv=None):
     shell_cmd.add_argument('--install', action='store_true', help='Write it under the Orbit home and source it from '
                            '~/.zshrc or ~/.bashrc (the old file is kept beside it)')
     shell_cmd.add_argument('--uninstall', action='store_true', help='Remove that block from the startup file')
+    voice_cmd = sub.add_parser('voice', help='Answers read aloud at the end of each turn: on | off | reset | status | '
+                                              'stop | say TEXT [--session [ID] | --global] [--voice NAME] [--sentences N]')
+    voice_cmd.add_argument('action', nargs='?', choices=('on', 'off', 'reset', 'status', 'stop', 'say'))
+    voice_cmd.add_argument('text', nargs='?', help='say: the words to read now')
+    voice_cmd.add_argument('--session', nargs='?', const='', default=None, metavar='ID',
+                           help='this session (default) or the one named; stop: only its speech')
+    voice_cmd.add_argument('--global', dest='global_default', action='store_true', help='every session (<home>/settings.json)')
+    voice_cmd.add_argument('--voice', dest='voice_name', help='the voice to read with (global; default: Yuna for Korean, '
+                           'else the system voice; "" removes it)')
+    voice_cmd.add_argument('--sentences', type=int, help='how many sentences of an answer are read (global; built in 3)')
+    go_cmd = sub.add_parser('go', help='Move the screen and the keyboard to the cmux session named (a workspace name, its '
+                                          'number from the top, a pane title, "옆 칸", "다음"); without a name: what can be named')
+    go_cmd.add_argument('name', nargs='*')
     continue_cmd = sub.add_parser('continue', help='Take a closed (or verified) task back: this session works on it again, '
                                                     'or, from a plain shell, the next new session in its folder')
     continue_cmd.add_argument('id')
@@ -419,9 +461,16 @@ def main(argv=None):
         except ValueError:
             payload = {}
         try:
-            output = attach.handle(store, args.event, payload, args.host)
+            output = None
+            if args.event == 'prompt':
+                output = _voice_prompt(store, payload, args.host)
+            if output is None:
+                output = attach.handle(store, args.event, payload, args.host)
             if output:
                 print(json.dumps(output, ensure_ascii=False))
+            if args.event == 'stop':
+                sys.stdout.flush()
+                _voice_stop(store, payload, args.host, output)
         finally:
             store.close()
         return 0
@@ -844,6 +893,41 @@ def main(argv=None):
                 print(restore.text(found))
                 return 0
             result = found
+        elif args.command == 'go':
+            from . import go, voice
+            name = ' '.join(args.name).strip()
+            if not name:
+                rows = go.listing()
+                if rows is None:
+                    raise ValueError('Not in cmux: there is nothing to move between')
+                result = {'workspaces': rows}
+            else:
+                result = go.go(name, korean=bool(go.HANGUL.search(name)))
+                if result is None:
+                    raise ValueError("Nothing in cmux is named '%s' (cosmos-orbit go lists what is)" % name)
+                if result.get('speak'):
+                    voice.announce(store, result['speak'])
+                if not result.get('moved') and not result.get('here'):
+                    print(json.dumps(result, ensure_ascii=False, indent=2))
+                    return 1
+        elif args.command == 'voice':
+            from . import voice
+            from .offload import here_session
+            session, _, how = here_session(store, args.session or None)
+            if args.action == 'stop':
+                result = {'stopped': voice.stop(store.home, session if args.session is not None else None)}
+            elif args.action == 'say':
+                if not args.text:
+                    raise ValueError('cosmos-orbit voice say "TEXT"')
+                result = voice.say_now(store, args.text, args.voice_name)
+            else:
+                changed = None
+                if args.action in ('on', 'off', 'reset') or args.voice_name is not None or args.sentences is not None:
+                    changed = voice.configure(store, 'global' if args.global_default else 'session', session,
+                                              mode=args.action if args.action in ('on', 'off') else None,
+                                              voice=args.voice_name, sentences=args.sentences,
+                                              reset=args.action == 'reset')
+                result = voice.view(store, session, how, changed)
         elif args.command == 'here':
             from . import restore
             from .typist import detect

@@ -1126,6 +1126,25 @@ if orbit:   # best effort: a send never fails because of it
 Where it keeps its records, under the Orbit home: the `terminals` table (session → pane), `wake/log.jsonl`
 (each waker run and its outcome), and a `message_wake` event in the receiving session's task.
 
+## Voice: answers read aloud, sessions switched by name
+
+On from the install; nothing to turn on. When a turn ends, the session in the pane the keyboard is in reads the start
+of its answer aloud (code, tables, links and paths left out; three sentences built in). Every other session says one
+line, the name to say to go there: "루미 위젯 세션이 답을 마쳤어요", "Aeris 통합의 AEO 프롬프트 최적화 세션이 …" when its
+workspace has several panes, "옆 칸의 … 세션이 …" for the other pane of the workspace you are in. One voice at a
+time; new input in a session stops what it was reading; `cosmos-orbit voice stop` stops everything,
+`cosmos-orbit voice off --global` turns it off (`ORBIT_VOICE=off` for one terminal). Korean answers use a Korean
+voice (Yuna first). A `claude -p` or `codex exec` run says nothing, and nothing is said from a turn Orbit sends back.
+
+A short prompt that only asks to move, typed or dictated (Claude Code's `/voice`, the Mac's dictation), moves the
+screen and the keyboard in cmux instead of reaching the model: "루미 위젯으로 옮겨 줘" (a workspace by its sidebar
+name), "3번으로 가" (its place from the top), "AEO 프롬프트 최적화로 옮겨" (a pane by its tab title), "옆 칸으로",
+"다음으로" / "이전으로", "switch to …". Orbit selects the workspace (`cmux select-workspace`), focuses the pane
+(`cmux focus-panel`) and says where it went, so the next words go to that session. A name that matches nothing goes
+on to the model unchanged ("이 함수를 utils로 옮겨 줘"); several places alike are named back and nothing moves.
+`cosmos-orbit go NAME` does the same from a shell or a Shortcut; `cosmos-orbit go` lists what can be named.
+Checked by `tests/verify_voice.py` (a fake cmux and a fake speech engine, with controls).
+
 ## Unattended in a private clone
 
 ```sh

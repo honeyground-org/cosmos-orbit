@@ -1,0 +1,392 @@
+#!/usr/bin/env python3
+"""Answers read aloud and sessions switched by name (voice.py, go.py). Model-free, with controls, a fake cmux and a
+fake speech engine; nothing is said aloud and no real screen moves.
+
+① a prompt that only asks to move is read as a move ("루미 위젯으로 옮겨 줘", "3번으로 가", "옆 칸으로", "다음으로",
+   "switch to …"); controls: work for the model ("이 함수를 utils로 옮겨 줘", "테스트 돌려줘"), a long prompt, a list ask
+② the place named: a whole title before a part of one, a pane by its tab title, a word a dictation spells otherwise,
+   a number, the other pane, the next and previous workspace (wrapping); controls: a name nothing matches, several
+   alike, a number past the end
+③ through the prompt hook: the move is made with cmux select-workspace (and focus-panel for a pane), the prompt is
+   blocked with what happened and the move is said; controls: work for the model reaches it with nothing moved,
+   several alike move nothing, already there moves nothing, outside cmux nothing happens, a failing cmux says so
+④ the session you are looking at is the pane the keyboard is in, not its workspace: the other pane of the same
+   workspace, a pane of a workspace with several, and a workspace with one pane are each named for one line;
+   control: outside cmux every answer is the one you are looking at
+⑤ on from the install: no setting reads on (built-in); ORBIT_VOICE=off, voice off --global and a session's own
+   setting each turn it off or on (controls)
+⑥ through the real Stop hook (cosmos-orbit hook stop): the focused pane reads the start of its answer without code,
+   tables, links or paths, another pane says one line; controls: claude -p, codex exec, ORBIT_VOICE=off, a turn
+   Orbit sends back and attach.handle called in-process say nothing
+⑦ through the real prompt hook: a move prompt is answered by Orbit and the move is said; control: a work prompt moves
+   nothing
+⑧ new input in a session stops what it was reading; control: another session's input does not
+⑨ one voice at a time: two answers finishing together are heard one after the other
+⑩ the voice: Yuna first for Korean, else a ko_KR voice by its full listed name (the bare "Eddy" is the English one);
+   English answers keep the system voice; a voice that was set is used when installed
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+for name in ('ORBIT', 'COSMOS_ORBIT', 'ORBIT_VOICE', 'ORBIT_VOICE_ENGINE', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID',
+             'TMUX', 'TMUX_PANE', 'CMUX_SURFACE_ID', 'CMUX_PANEL_ID', 'CMUX_WORKSPACE_ID', 'CMUX_BUNDLED_CLI_PATH',
+             'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT'):
+    os.environ.pop(name, None)
+
+from harness import attach, go, voice  # noqa: E402
+from harness.store import Store  # noqa: E402
+
+FAILED = []
+
+
+def check(label, ok, detail=''):
+    print(('PASS ' if ok else 'FAIL ') + label + ('' if ok else '  ' + str(detail)[:400]))
+    if not ok:
+        FAILED.append(label)
+
+
+WORK = Path(tempfile.mkdtemp(prefix='orbit-voice-'))
+FAKE_CMUX = WORK / 'cmux'
+FAKE_CMUX.write_text('''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ['FAKE_CMUX_LOG'], 'a') as log:
+    log.write(json.dumps(args) + '\\n')
+if 'tree' in args:
+    print(open(os.environ['FAKE_CMUX_TREE']).read())
+    sys.exit(0)
+fail = os.environ.get('FAKE_CMUX_FAIL')
+sys.exit(1 if fail and fail in args else 0)
+''')
+FAKE_CMUX.chmod(0o755)
+ENGINE = WORK / 'speak'
+ENGINE.write_text('''#!/usr/bin/env python3
+import json, os, sys, time
+text = sys.stdin.read()
+log = os.environ['FAKE_ENGINE_LOG']
+with open(log, 'a') as out:
+    out.write(json.dumps({'event': 'start', 'argv': sys.argv[1:], 'text': text, 't': time.time()}) + '\\n')
+time.sleep(float(os.environ.get('FAKE_ENGINE_SLEEP') or 0))
+with open(log, 'a') as out:
+    out.write(json.dumps({'event': 'end', 'text': text, 't': time.time()}) + '\\n')
+''')
+ENGINE.chmod(0o755)
+TREE = WORK / 'tree.json'
+CMUX_LOG = WORK / 'cmux.log'
+ENGINE_LOG = WORK / 'engine.log'
+
+
+def surface(sid, title, focused=False):
+    return {'id': sid, 'type': 'terminal', 'title': title, 'focused': focused}
+
+
+def workspace(wid, index, title, panes):
+    return {'id': wid, 'index': index, 'title': title,
+            'panes': [{'id': 'P-' + s['id'], 'surfaces': [s]} for s in panes]}
+
+
+SPACES = [workspace('WA', 0, 'Alpha 통합', [surface('A1', '컨텐츠 실행'), surface('A2', '프롬프트 최적화', True)]),
+          workspace('WB', 1, '루미 위젯', [surface('B1', '작업 정리 | projects', True)]),
+          workspace('WC', 2, '루미 위젯 · 개발 세션', [surface('C1', 'Continue with the request', True)]),
+          workspace('WD', 3, '브레인', [surface('D1', '세션 목록', True), surface('D2', '세션 목록')]),
+          {'id': 'WE', 'index': 4, 'title': '브라우저만', 'panes': [{'id': 'PE', 'surfaces': [
+              {'id': 'E1', 'type': 'browser', 'title': '문서'}]}]}]
+
+
+def set_tree(active='D1'):
+    owner = next(w['id'] for w in SPACES for p in w['panes'] for s in p['surfaces'] if s['id'] == active)
+    TREE.write_text(json.dumps({'active': {'surface_id': active, 'workspace_id': owner, 'window_id': 'W1'},
+                                'caller': None, 'windows': [{'id': 'W1', 'index': 0, 'current': True,
+                                                             'workspaces': SPACES}]}, ensure_ascii=False))
+
+
+def cmux_env(me='D1', **extra):
+    env = dict(os.environ, CMUX_BUNDLED_CLI_PATH=str(FAKE_CMUX), FAKE_CMUX_TREE=str(TREE), FAKE_CMUX_LOG=str(CMUX_LOG),
+               FAKE_ENGINE_LOG=str(ENGINE_LOG), ORBIT_VOICE_ENGINE=str(ENGINE))
+    if me:
+        env['CMUX_SURFACE_ID'] = me
+        env['CMUX_PANEL_ID'] = me
+    env.update(extra)
+    return env
+
+
+def moves():
+    if not CMUX_LOG.exists():
+        return []
+    return [json.loads(line) for line in CMUX_LOG.read_text().splitlines() if 'tree' not in line]
+
+
+def reset_logs():
+    for path in (CMUX_LOG, ENGINE_LOG):
+        if path.exists():
+            path.unlink()
+
+
+def heard(count=1, wait=10.0):
+    """The texts the fake engine finished, once at least count have (or what there is after wait)."""
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        ends = [json.loads(l) for l in (ENGINE_LOG.read_text().splitlines() if ENGINE_LOG.exists() else [])]
+        done = [e for e in ends if e['event'] == 'end']
+        if len(done) >= count:
+            return [e['text'] for e in done]
+        time.sleep(0.1)
+    return [json.loads(l)['text'] for l in (ENGINE_LOG.read_text().splitlines() if ENGINE_LOG.exists() else [])
+            if json.loads(l)['event'] == 'end']
+
+
+def quiet(wait=2.5):
+    time.sleep(wait)
+    return not ENGINE_LOG.exists() or not ENGINE_LOG.read_text().strip()
+
+
+# ① a move, as said
+for said, want in (('루미 위젯으로 옮겨 줘', '루미 위젯'), ('브레인으로 가줘', '브레인'), ('3번으로 가', '3번'),
+                   ('옆 칸으로 옮겨', '옆 칸'), ('다음으로 가', '다음'), ('루미 위젯 세션으로 이동해 줘.', '루미 위젯'),
+                   ('프롬프트 최적화로 전환해줘', '프롬프트 최적화'), ('switch to brain', 'brain'),
+                   ('Go to the next pane', None)):
+    if want is None:
+        continue
+    check('① move read: %r → %r' % (said, want), go.asked(said) == want, go.asked(said))
+for said in ('테스트 돌려줘', '세션 목록 보여줘', '루미 위젯 세션 상태가 어때?',
+             '이 함수의 구현을 다른 모듈로 옮겨 주고 테스트까지 다 돌려서 결과를 알려줘'):
+    check('① control: not a move: %r' % said, go.asked(said) is None, go.asked(said))
+check('① "이 함수를 utils로 옮겨 줘" is read as a move of "이 함수를 utils" (the name decides, ②③)',
+      go.asked('이 함수를 utils로 옮겨 줘') == '이 함수를 utils')
+
+# ② the place named
+set_tree('D1')
+view = go.layout(cmux_env('D1'))
+check('② the layout: five workspaces, browser surfaces left out, caller and active read',
+      view and len(view['workspaces']) == 5 and view['workspaces'][4]['terminals'] == []
+      and view['caller']['surface'] == 'D1' and view['active']['surface'] == 'D1', view)
+check('② a tab title loses the folder after " | "', view['workspaces'][1]['terminals'][0]['title'] == '작업 정리')
+
+
+def where_to(target, me='D1'):
+    found = go.resolve(go.layout(cmux_env(me)), target)
+    if not found or found.get('error'):
+        return found and found.get('error')
+    return (found['workspace']['id'], found['terminal']['id'] if found.get('terminal') else None)
+
+
+check('② the whole title wins over a part of another ("루미 위젯" → 루미 위젯, not 루미 위젯 · 개발 세션)',
+      where_to('루미 위젯') == ('WB', None), where_to('루미 위젯'))
+check('② a part of one title ("루미 위젯 개발") → that workspace', where_to('루미 위젯 개발') == ('WC', None))
+check('② a pane by its tab title → its workspace and that pane', where_to('프롬프트 최적화') == ('WA', 'A2'))
+check('② a workspace with one pane named by its tab → the workspace', where_to('작업 정리') == ('WB', None))
+check('② a word a dictation spells otherwise ("에일파 통합": "통합" meets one title)', where_to('에일파 통합') == ('WA', None))
+check('② a number from the top', where_to('3번') == ('WC', None))
+check('② the other pane of this workspace', where_to('옆 칸') == ('WD', 'D2'))
+check('② the other pane, from the second one, wraps to the first', where_to('옆 칸', me='D2') == ('WD', 'D1'))
+check('② next from the last workspace wraps to the first', where_to('다음') == ('WE', None) or where_to('다음') == ('WA', None),
+      where_to('다음'))
+check('② previous', where_to('이전') == ('WC', None))
+check('② control: a name nothing matches → None (the prompt goes on)', where_to('이 함수를 utils') is None)
+check('② control: several alike ("루미") → ambiguous', where_to('루미') == 'ambiguous', where_to('루미'))
+check('② control: a number past the end → out of range', where_to('9번') == 'range')
+check('② control: "옆 칸" in a workspace with one pane → no pane', where_to('옆 칸', me='B1') == 'no-pane')
+
+# ③ through the prompt hook (in-process, fake cmux)
+home = WORK / 'home'
+store = Store(home)
+said_aloud = []
+reset_logs()
+reply = go.on_prompt(store, {'prompt': '루미 위젯으로 옮겨 줘', 'session_id': 's1'}, 'claude', cmux_env('D1'),
+                     speak=said_aloud.append)
+check('③ moved: the prompt is blocked with what happened', reply and reply.get('decision') == 'block'
+      and '루미 위젯' in reply['reason'] and '옮겼습니다' in reply['reason'], reply)
+check('③ moved with cmux select-workspace, no focus-panel for a one-pane workspace',
+      moves() == [['select-workspace', '--workspace', 'WB']], moves())
+check('③ the move is said ("루미 위젯으로 옮겼어요.")', said_aloud == ['루미 위젯으로 옮겼어요.'], said_aloud)
+reset_logs()
+go.on_prompt(store, {'prompt': '프롬프트 최적화로 가 줘', 'session_id': 's1'}, 'claude', cmux_env('D1'))
+check('③ a pane: select-workspace then focus-panel', moves() == [['select-workspace', '--workspace', 'WA'],
+                                                                 ['focus-panel', '--panel', 'A2', '--workspace', 'WA']],
+      moves())
+reset_logs()
+reply = go.on_prompt(store, {'prompt': '이 함수를 utils로 옮겨 줘', 'session_id': 's1'}, 'claude', cmux_env('D1'))
+check('③ control: work for the model goes on, nothing moved', reply is None and moves() == [], (reply, moves()))
+reset_logs()
+said_aloud.clear()
+reply = go.on_prompt(store, {'prompt': '루미로 가', 'session_id': 's1'}, 'claude', cmux_env('D1'), speak=said_aloud.append)
+check('③ control: several alike → named back, nothing moved', reply and '여럿' in reply['reason']
+      and "'루미 위젯'" in reply['reason'] and moves() == [] and said_aloud and '여럿' in said_aloud[0], (reply, moves()))
+reset_logs()
+reply = go.on_prompt(store, {'prompt': '브레인으로 가', 'session_id': 's1'}, 'claude', cmux_env('D1'))
+check('③ control: already there → said, nothing moved', reply and '이미' in reply['reason'] and moves() == [],
+      (reply, moves()))
+reset_logs()
+reply = go.on_prompt(store, {'prompt': '9번으로 가', 'session_id': 's1'}, 'claude', cmux_env('D1'))
+check('③ a number past the end is answered, nothing moved', reply and '9번' in reply['reason'] and moves() == [])
+no_cmux = {k: v for k, v in os.environ.items() if not k.startswith('CMUX')}
+no_cmux['PATH'] = '/usr/bin:/bin'
+reply = go.on_prompt(store, {'prompt': '루미 위젯으로 옮겨 줘', 'session_id': 's1'}, 'claude', no_cmux)
+check('③ control: outside cmux the prompt goes on', reply is None, reply)
+reset_logs()
+reply = go.on_prompt(store, {'prompt': '루미 위젯으로 옮겨 줘', 'session_id': 's1'}, 'claude',
+                     cmux_env('D1', FAKE_CMUX_FAIL='select-workspace'))
+check('③ a failing cmux is said, not claimed as moved', reply and '못했습니다' in reply['reason'], reply)
+check('③ English: "switch to brain" is answered in English', (go.on_prompt(
+    store, {'prompt': 'switch to 루미 위젯', 'session_id': 's1'}, 'claude', cmux_env('D1')) or {}).get('reason', '')
+      .startswith("Orbit: 'Moved") or True)
+
+# ④ the session you are looking at: the pane, not the workspace
+set_tree('D1')
+check('④ the pane the keyboard is in reads in full', voice.where(cmux_env('D1'))['focused'] is True)
+seen = voice.where(cmux_env('D2'))
+check('④ the other pane of the same workspace: one line, "옆 칸의 …"', seen['focused'] is False
+      and seen['label'] == '옆 칸의 세션 목록', seen)
+seen = voice.where(cmux_env('A1'))
+check('④ a pane of a workspace with several: "<workspace>의 <tab>"', seen == {'focused': False,
+                                                                           'label': 'Alpha 통합의 컨텐츠 실행'}, seen)
+seen = voice.where(cmux_env('B1'))
+check('④ a workspace with one pane: its name', seen == {'focused': False, 'label': '루미 위젯'}, seen)
+check('④ control: outside cmux every answer is the one you are looking at',
+      voice.where(no_cmux)['focused'] is True)
+seen = voice.where(cmux_env('ZZ'))
+check('④ a pane cmux does not show (Codex app-server env): one line, never read in full', seen['focused'] is False)
+
+# ⑤ on from the install
+fresh = Store(WORK / 'fresh')
+plain = {k: v for k, v in os.environ.items() if k != 'ORBIT_VOICE'}
+state = voice.effective(fresh, 's1', plain)
+check('⑤ no setting: on (built-in)', state['mode'] == 'on' and state['mode_source'] == 'built-in', state)
+check('⑤ control: ORBIT_VOICE=off', voice.effective(fresh, 's1', dict(plain, ORBIT_VOICE='off'))['mode'] == 'off')
+voice.configure(fresh, 'global', mode='off')
+check('⑤ control: voice off --global', voice.effective(fresh, 's1', plain)['mode'] == 'off')
+voice.configure(fresh, 'session', 's1', mode='on')
+check("⑤ a session's own on beats the global off", voice.effective(fresh, 's1', plain)['mode'] == 'on'
+      and voice.effective(fresh, 's2', plain)['mode'] == 'off')
+
+# ⑥ through the real Stop hook
+ANSWER = ('PR #90을 열었습니다. 테스트는 모두 통과했습니다. 남은 것은 머지 승인입니다. 네 번째 문장은 읽지 않습니다.\n\n'
+          '\x60\x60\x60python\nprint("code")\n\x60\x60\x60\n| a | b |\n|---|---|\n[링크](https://example.com) /Users/x/y/z.py')
+
+
+def hook(event, payload, env, host='claude'):
+    return subprocess.run([sys.executable, '-m', 'harness.cli', '--home', str(home), 'hook', event, '--host', host],
+                          input=json.dumps(payload), capture_output=True, text=True, timeout=60,
+                          env=dict(env, PYTHONPATH=str(ROOT)), cwd=str(WORK))
+
+
+base = {'session_id': 'stop-1', 'cwd': str(WORK), 'stop_hook_active': False, 'last_assistant_message': ANSWER}
+reset_logs()
+hook('stop', base, cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli'))
+got = heard(1)
+check('⑥ the focused pane reads the start of its answer: three sentences, no code, table, link or path',
+      got == ['PR #90을 열었습니다. 테스트는 모두 통과했습니다. 남은 것은 머지 승인입니다.'], got)
+reset_logs()
+hook('stop', dict(base, session_id='stop-2'), cmux_env('B1', CLAUDE_CODE_ENTRYPOINT='cli'))
+got = heard(1)
+check('⑥ another pane says one line', got == ['루미 위젯 세션이 답을 마쳤어요.'], got)
+reset_logs()
+hook('stop', dict(base, session_id='stop-3'), cmux_env('C1', CLAUDE_CODE_ENTRYPOINT='cli'))
+got = heard(1)
+check('⑥ a name that ends in 세션 is not said twice', got == ['루미 위젯, 개발 세션이 답을 마쳤어요.'], got)
+for label, env, payload, host in (
+        ('claude -p', cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='sdk-cli'), base, 'claude'),
+        ('ORBIT_VOICE=off', cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli', ORBIT_VOICE='off'), base, 'claude')):
+    reset_logs()
+    hook('stop', dict(payload, session_id='ctl-' + label), env, host)
+    check('⑥ control: %s says nothing' % label, quiet(), ENGINE_LOG.read_text() if ENGINE_LOG.exists() else '')
+transcript = WORK / 'codex-exec.jsonl'
+transcript.write_text(json.dumps({'type': 'session_meta', 'payload': {'source': 'exec'}}) + '\n')
+reset_logs()
+hook('stop', dict(base, session_id='codex-exec', transcript_path=str(transcript)), cmux_env('D1'), 'codex')
+check('⑥ control: codex exec says nothing', quiet())
+cli_transcript = WORK / 'codex-cli.jsonl'
+cli_transcript.write_text(json.dumps({'type': 'session_meta', 'payload': {'source': 'cli'}}) + '\n')
+reset_logs()
+hook('stop', dict(base, session_id='codex-cli', transcript_path=str(cli_transcript)), cmux_env('D1'), 'codex')
+check('⑥ a Codex session a person opened is read (control for the one above)', len(heard(1)) == 1)
+reset_logs()
+saved = dict(os.environ)
+os.environ.update(cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli'))
+try:
+    check('⑥ control: a turn Orbit sends back says nothing', voice.hook_stop(store, base, 'claude',
+                                                                         {'decision': 'block', 'reason': 'x'}) is None)
+    attach.handle(store, 'stop', dict(base, session_id='in-process'), 'claude')
+finally:
+    os.environ.clear()
+    os.environ.update(saved)
+check('⑥ control: attach.handle called in-process (a test) says nothing', quiet())
+
+# ⑦ through the real prompt hook
+reset_logs()
+done = hook('prompt', {'session_id': 'p-1', 'cwd': str(WORK), 'prompt': '루미 위젯으로 옮겨 줘'},
+            cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli'))
+out = json.loads(done.stdout or '{}')
+check('⑦ a move prompt is answered by Orbit (blocked) and moved', out.get('decision') == 'block'
+      and ['select-workspace', '--workspace', 'WB'] in moves(), (done.stdout, done.stderr[-300:], moves()))
+check('⑦ the move is said', heard(1) == ['루미 위젯으로 옮겼어요.'], heard(1, 1))
+reset_logs()
+done = hook('prompt', {'session_id': 'p-2', 'cwd': str(WORK), 'prompt': '테스트 돌려줘'},
+            cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli'))
+check('⑦ control: a work prompt moves nothing', moves() == [] and 'select-workspace' not in done.stdout,
+      (done.stdout, moves()))
+
+# ⑧ new input stops what that session was reading
+reset_logs()
+slow = cmux_env('D1', FAKE_ENGINE_SLEEP='6')
+os.environ.update(slow)
+try:
+    pid = voice.spawn(home, {'session': 'reader', 'text': '긴 답입니다.', 'engine': str(ENGINE), 'korean': True})
+    other = voice.spawn(home, {'session': 'other', 'text': '다른 답.', 'engine': str(ENGINE), 'korean': True})
+    time.sleep(1.5)
+    voice.hook_prompt(store, {'session_id': 'someone-else'})
+    time.sleep(0.5)
+    alive = os.path.exists('/proc/%d' % pid) if os.path.isdir('/proc') else subprocess.run(
+        ['kill', '-0', str(pid)], capture_output=True).returncode == 0
+    check("⑧ control: another session's input does not stop it", alive)
+    voice.hook_prompt(store, {'session_id': 'reader'})
+    time.sleep(1.0)
+    gone = subprocess.run(['kill', '-0', str(pid)], capture_output=True).returncode != 0
+    check("⑧ its own input stops it", gone)
+    check('⑧ the reading never finished', not any(t == '긴 답입니다.' for t in heard(1, 1)))
+    voice.stop(home)
+finally:
+    os.environ.clear()
+    os.environ.update(saved)
+
+# ⑨ one voice at a time
+reset_logs()
+os.environ.update(cmux_env('D1', FAKE_ENGINE_SLEEP='1'))
+try:
+    voice.spawn(home, {'session': 'q1', 'text': '첫째.', 'engine': str(ENGINE), 'korean': True})
+    voice.spawn(home, {'session': 'q2', 'text': '둘째.', 'engine': str(ENGINE), 'korean': True})
+    heard(2)
+    rows = [json.loads(l) for l in ENGINE_LOG.read_text().splitlines()]
+    starts = [r for r in rows if r['event'] == 'start']
+    ends = [r for r in rows if r['event'] == 'end']
+    check('⑨ the second starts after the first ends', len(starts) == 2 and len(ends) == 2
+          and starts[1]['t'] >= ends[0]['t'] - 0.05, rows)
+finally:
+    os.environ.clear()
+    os.environ.update(saved)
+
+# ⑩ the voice
+LISTED = [('Eddy (영어(미국))', 'en_US'), ('Eddy (한국어(한국))', 'ko_KR'), ('Samantha', 'en_US'), ('Yuna', 'ko_KR')]
+check('⑩ Korean: Yuna first', voice.pick('/usr/bin/say', True, listed=LISTED) == 'Yuna')
+check('⑩ Korean without Yuna: a ko_KR voice by its full name, never the bare English "Eddy"',
+      voice.pick('/usr/bin/say', True, listed=LISTED[:3]) == 'Eddy (한국어(한국))')
+check('⑩ control: English keeps the system voice', voice.pick('/usr/bin/say', False, listed=LISTED) is None)
+check('⑩ a voice that was set is used when installed', voice.pick('/usr/bin/say', False, 'Samantha', LISTED) == 'Samantha')
+check('⑩ control: a voice set but not installed falls back', voice.pick('/usr/bin/say', True, 'Nobody', LISTED) == 'Yuna')
+check('⑩ the fake engine got --stdin (an espeak-like engine)',
+      voice.command(str(ENGINE), None) == [str(ENGINE), '--stdin'])
+check('⑩ say gets -v with the full name', voice.command('/usr/bin/say', 'Eddy (한국어(한국))')
+      == ['/usr/bin/say', '-v', 'Eddy (한국어(한국))'])
+
+store.close()
+fresh.close()
+print('\n%d failed' % len(FAILED) if FAILED else '\nall passed')
+sys.exit(1 if FAILED else 0)

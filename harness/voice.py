@@ -1,0 +1,393 @@
+"""Answers read aloud: when a session's turn ends, the start of its answer is spoken.
+
+The user, 2026-12-03: "응답을 TTS로 해서 말로 들을 수 있도록 하는 기능은 없을까? 이것을 올빗에 넣고 싶어.", then "이것은
+올빗을 설치해서 사용을 하면 바로 tts까지 자동으로 되어야 하는 기능이야." On from the install, nothing to turn on
+("cosmos-orbit voice off" turns it off). At the end of a turn (the Stop hook, when Orbit lets the turn end):
+  - the session you are looking at (in cmux: the pane the keyboard is in; outside cmux, always) reads the start of its
+    answer: code, tables, links and paths left out, the first few sentences (built in 3);
+  - any other session says one line instead: "<its workspace> 세션이 답을 마쳤어요" (the pane's title too when its
+    workspace has several, "옆 칸의 …" for another pane of the workspace you are in) — the name to say to move there
+    (go.py);
+  - one voice at a time: speakers queue on one lock, so sessions that finish together are heard one after another;
+  - new input in a session stops what that session was reading, and "cosmos-orbit voice stop" stops everything.
+Spoken only from the host's own hook process (cli.py "hook"), never from attach.handle called in-process, so a test
+run says nothing. A "claude -p" run and a "codex exec" run say nothing: nobody is listening. A session's scope
+(default), ORBIT_VOICE for a terminal, or --global; the voice and the number of sentences are global (settings.json
+"voice"). A Korean answer uses a Korean voice (Yuna when installed, else the first ko_KR voice by its full name: the
+bare "Eddy" is the English one and reads Korean as nothing, measured 2026-12-03). The engine is macOS say, else
+espeak-ng or espeak (ORBIT_VOICE_ENGINE names another); with none the feature says so and stays silent.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+
+SECTION = 'voice'
+ENV = 'ORBIT_VOICE'
+SESSION_KEY = 'voice_session:'
+BUILT_IN = {'mode': 'on', 'sentences': 3}       # on from the install (the user, 2026-12-03)
+MAX_CHARS = 400
+KOREAN_VOICE = 'Yuna'
+HANGUL = re.compile(r'[가-힣]')
+ENGINES = ('say', 'espeak-ng', 'espeak')
+
+
+def mode_value(value):
+    value = str(value or '').strip().lower()
+    return value if value in ('on', 'off') else None
+
+
+def sentences_value(value):
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if 1 <= number <= 20 else None
+
+
+def engine(environ=None):
+    env = os.environ if environ is None else environ
+    chosen = env.get('ORBIT_VOICE_ENGINE')
+    if chosen:
+        return chosen if os.access(chosen, os.X_OK) else None
+    for name in ENGINES:
+        path = shutil.which(name)
+        if path:
+            return path
+    return None
+
+
+def effective(store, session=None, environ=None, data=None):
+    """Whether answers are read here, where that comes from, the voice, the sentences and the engine."""
+    env = os.environ if environ is None else environ
+    if data is None:
+        from .continuity import read_settings
+        data = read_settings(store)[0]
+    section = (data or {}).get(SECTION)
+    section = section if isinstance(section, dict) else {}
+    own = mode_value(store.preference(SESSION_KEY + session)) if session else None
+    for value, source in ((own, 'session'), (mode_value(env.get(ENV)), 'environment'),
+                          (mode_value(section.get('mode')), 'global'), (BUILT_IN['mode'], 'built-in')):
+        if value:
+            break
+    return {'mode': value, 'mode_source': source, 'voice': str(section.get('voice') or '').strip() or None,
+            'sentences': sentences_value(section.get('sentences')) or BUILT_IN['sentences'], 'engine': engine(env)}
+
+
+FENCE = re.compile(r'\x60\x60\x60.*?(?:\x60\x60\x60|$)', re.S)
+LINK = re.compile(r'\[([^\]]+)\]\([^)]*\)')
+URL = re.compile(r'https?://\S+')
+PATH = re.compile(r'(?<![\w.])(?:~|\.{1,2})?/[\w.@%+-]+(?:/[\w.@%+-]+)+/?|(?<![\w/])[\w.-]+/[\w.-]+(?:/[\w.-]+)+')
+INLINE = re.compile(r'\x60([^\x60]*)\x60')
+
+
+def clean(text, sentences=BUILT_IN['sentences'], limit=MAX_CHARS):
+    """The words worth hearing at the start of an answer: no code blocks, tables, links, paths or markup; the first
+    \`sentences\` sentences (each line of a list counts as one), at most \`limit\` characters."""
+    text = FENCE.sub('\n', str(text or ''))
+    lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('|') or re.fullmatch(r'[-=*_|:\s]+', line):
+            continue
+        lines.append(re.sub(r'^(#{1,6}\s+|>\s*|[-*+]\s+|\d+[.)]\s+)', '', line))
+    text = '\n'.join(lines)
+    text = LINK.sub(r'\1', text)
+    text = URL.sub(' ', text)
+    text = INLINE.sub(lambda m: m.group(1) if len(m.group(1)) <= 40 and not PATH.search(m.group(1)) else ' ', text)
+    text = PATH.sub(' ', text)
+    text = re.sub(r'\*{1,3}|~~|<br\s*/?>', '', text)
+    parts = []
+    for line in text.splitlines():
+        for piece in re.split(r'(?<=[.!?。])\s+', line):
+            piece = ' '.join(piece.split()).strip(' :;,·-')
+            if re.search(r'[0-9A-Za-z가-힣]', piece):
+                parts.append(piece)
+    out = ' '.join(parts[:sentences])
+    if len(out) > limit:
+        out = out[:limit].rsplit(' ', 1)[0] + '…'
+    return out
+
+
+def _short(title, limit=24):
+    title = ' '.join(str(title or '').split())
+    if len(title) <= limit:
+        return title
+    cut = title[:limit].rsplit(' ', 1)[0]
+    return cut if len(cut) >= limit // 2 else title[:limit]
+
+
+def where(environ=None, run=None, cwd=None):
+    """{'focused': bool, 'label': the words naming this session to someone looking elsewhere}. Outside cmux every
+    answer is the one you are looking at; in cmux only the pane the keyboard is in (cmux tree: active)."""
+    from . import go
+    env = os.environ if environ is None else environ
+    folder = os.path.basename(str(cwd or '').rstrip('/')) or None
+    if not (env.get('CMUX_SURFACE_ID') or env.get('CMUX_PANEL_ID')):
+        return {'focused': True, 'label': folder}          # not in a cmux pane: the only screen there is
+    view = go.layout(env, run)
+    if not view:
+        return {'focused': True, 'label': folder}
+    mine = (view.get('caller') or {}).get('surface')
+    active = (view.get('active') or {}).get('surface')
+    if mine and active and mine.upper() == active.upper():
+        return {'focused': True, 'label': None}
+    workspace, terminal = go.place(view, mine)
+    if not workspace:                                  # this pane is not found: never read in full by default
+        return {'focused': False, 'label': folder}
+    here, _ = go.place(view, active)
+    title = _short(terminal['title'])
+    if here and here['id'] == workspace['id']:
+        return {'focused': False, 'label': ('옆 칸의 %s' % title) if title else '옆 칸', 'beside': True}
+    if len(workspace['terminals']) > 1 and title and title != workspace['title']:
+        return {'focused': False, 'label': '%s의 %s' % (workspace['title'], title)}
+    return {'focused': False, 'label': workspace['title'] or title or folder}
+
+
+def _exec_run(host, payload, env):
+    """A run nobody listens to: claude -p (sdk-cli), or codex exec (its transcript says so)."""
+    if host == 'claude':
+        return env.get('CLAUDE_CODE_ENTRYPOINT') == 'sdk-cli'
+    if host == 'codex':
+        try:
+            with open(payload.get('transcript_path') or '', encoding='utf-8') as handle:
+                first = json.loads(handle.readline() or '{}')
+        except (OSError, TypeError, ValueError):
+            return False
+        meta = first.get('payload') if isinstance(first.get('payload'), dict) else first
+        return meta.get('source') == 'exec' or meta.get('originator') == 'codex_exec'
+    return False
+
+
+def utterance(store, payload, host, environ=None, run=None):
+    """What a finished turn says, or None: {'session', 'text', 'engine', 'korean', 'voice'}."""
+    env = os.environ if environ is None else environ
+    session = payload.get('session_id')
+    settings = effective(store, session, env)
+    if settings['mode'] != 'on' or not settings['engine']:
+        return None
+    if _exec_run(host, payload, env):
+        return None
+    said = str(payload.get('last_assistant_message') or '').strip()
+    if not said:
+        return None
+    korean = bool(HANGUL.search(said))
+    seen = where(env, run, payload.get('cwd'))
+    if seen['focused']:
+        text = clean(said, settings['sentences'])
+    else:
+        name = re.sub(r'\s*세션$', '', str(seen.get('label') or '')).strip()
+        if korean:
+            text = '%s 세션이 답을 마쳤어요.' % spoken(name) if name else '다른 세션이 답을 마쳤어요.'
+        else:
+            text = '%s session finished.' % spoken(name) if name else 'Another session finished.'
+    if not text:
+        return None
+    return {'session': session, 'text': text, 'engine': settings['engine'], 'korean': korean,
+            'voice': settings['voice']}
+
+
+def spoken(text):
+    from .go import spoken as said
+    return said(text)
+
+
+def _dir(home):
+    path = Path(home) / 'voice'
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _slug(value):
+    return re.sub(r'[^0-9A-Za-z_-]', '_', str(value or 'cli'))[:80]
+
+
+def spawn(home, request):
+    """A detached speaker: it waits its turn on the voice lock, speaks, and leaves. Returns its pid."""
+    package_root = str(Path(__file__).resolve().parent.parent)
+    env = dict(os.environ)
+    env['PYTHONPATH'] = package_root + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+    with open(Path(home) / 'hooks.log', 'a', encoding='utf-8') as output:
+        process = subprocess.Popen([sys.executable, '-m', 'harness.voice', json.dumps(dict(request, home=str(home)))],
+                                   stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT, env=env,
+                                   start_new_session=True)
+    (_dir(home) / ('%s.%d.pid' % (_slug(request.get('session')), process.pid))).write_text(str(process.pid))
+    return process.pid
+
+
+def stop(home, session=None):
+    """Stop the speakers of one session (None: all of them), speaking or waiting their turn. Returns how many."""
+    stopped = 0
+    for path in _dir(home).glob(('%s.*.pid' % _slug(session)) if session else '*.pid'):
+        try:
+            pid = int(path.read_text())
+            os.killpg(pid, signal.SIGTERM)              # the speaker and the engine it runs share its process group
+            stopped += 1
+        except (OSError, ValueError):
+            pass
+        try:
+            path.unlink()
+        except OSError:
+            pass
+    return stopped
+
+
+LISTED = re.compile(r'^(?P<name>.+?)\s{2,}(?P<locale>[a-z]{2,3}_[A-Za-z0-9]+)\s')
+
+
+def voices(path):
+    """[(name as listed, locale)] of macOS say; [] for another engine or when it cannot be listed."""
+    if os.path.basename(path) != 'say':
+        return []
+    try:
+        listed = subprocess.run([path, '-v', '?'], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in listed.splitlines():
+        match = LISTED.match(line)
+        if match:
+            found.append((match.group('name').strip(), match.group('locale')))
+    return found
+
+
+def pick(path, korean, wanted=None, listed=None):
+    """The voice to read with: the one set (when installed), else for Korean a ko_KR voice (Yuna first), else None
+    (the system voice)."""
+    if os.path.basename(path) != 'say':
+        return KOREAN_VOICE if korean else None
+    listed = voices(path) if listed is None else listed
+    names = [name for name, _ in listed]
+    if wanted:
+        for name in names:
+            if name == wanted or name.split(' (')[0] == wanted:
+                return name
+    if korean:
+        korean_voices = [name for name, locale in listed if locale.lower().startswith('ko')]
+        for name in korean_voices:
+            if name.split(' (')[0] == KOREAN_VOICE:
+                return name
+        return korean_voices[0] if korean_voices else None
+    return None
+
+
+def command(path, voice):
+    """argv that reads its text from stdin."""
+    if os.path.basename(path) == 'say':
+        return [path] + (['-v', voice] if voice else [])
+    return [path, '--stdin'] + (['-v', 'ko'] if voice == KOREAN_VOICE else [])
+
+
+def _speak(request):
+    import fcntl
+    home = request['home']
+    mine = _dir(home) / ('%s.%d.pid' % (_slug(request.get('session')), os.getpid()))
+    try:
+        with open(_dir(home) / 'lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)            # one voice at a time: the others wait here, in order
+            if not mine.exists():
+                return                                  # stopped while it waited
+            voice = pick(request['engine'], request.get('korean'), request.get('voice'))
+            subprocess.run(command(request['engine'], voice), input=request['text'].encode('utf-8'),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+    finally:
+        try:
+            mine.unlink()
+        except OSError:
+            pass
+
+
+def hook_stop(store, payload, host, output=None, environ=None, run=None):
+    """The Stop hook's part (cli.py, after Orbit's own): when Orbit lets the turn end, its answer is read (or one
+    line), in the background. Returns the speaker's pid or None."""
+    if (output or {}).get('decision'):
+        return None                                     # Orbit sent the turn back: it has not ended
+    said = utterance(store, payload, host, environ, run)
+    return spawn(store.home, said) if said else None
+
+
+def hook_prompt(store, payload):
+    """New input in a session stops what that session was reading."""
+    session = payload.get('session_id')
+    return stop(store.home, session) if session and (Path(store.home) / 'voice').is_dir() else 0
+
+
+def announce(store, text, session=None, environ=None):
+    """Say one line now (a move, go.py) when answers are read aloud here; returns the pid or None."""
+    env = os.environ if environ is None else environ
+    settings = effective(store, session, env)
+    if settings['mode'] != 'on' or not settings['engine'] or not text:
+        return None
+    return spawn(store.home, {'session': session or 'cli', 'text': text, 'engine': settings['engine'],
+                              'korean': bool(HANGUL.search(text)), 'voice': settings['voice']})
+
+
+def configure(store, scope, session=None, mode=None, voice=None, sentences=None, reset=False):
+    """\`cosmos-orbit voice on|off|reset\` at one scope; --voice and --sentences are global."""
+    changed = {'scope': scope}
+    if mode is not None:
+        if mode_value(mode) is None:
+            raise ValueError('The voice mode is on or off')
+        changed['mode'] = mode_value(mode)
+    if sentences is not None:
+        if sentences_value(sentences) is None:
+            raise ValueError('--sentences takes a number from 1 to 20')
+        changed['sentences'] = sentences_value(sentences)
+    if voice is not None:
+        changed['voice'] = str(voice).strip()
+    if scope == 'session' and ('mode' in changed or reset):
+        if not session:
+            raise ValueError('No session here; add --global, or --session ID')
+        store.preference(SESSION_KEY + session, '' if reset else changed['mode'])
+        changed['session'] = session
+    globals_ = {k: v for k, v in changed.items() if k in ('voice', 'sentences')}
+    if scope == 'global' and 'mode' in changed:
+        globals_['mode'] = changed['mode']
+    if globals_ or (scope == 'global' and reset):
+        from .continuity import settings_path, update_settings
+
+        def apply(section):
+            if reset and scope == 'global':
+                for key in ('mode', 'voice', 'sentences'):
+                    section.pop(key, None)
+            for key, value in globals_.items():
+                if key == 'voice' and not value:
+                    section.pop('voice', None)
+                else:
+                    section[key] = value
+        update_settings(store, apply, SECTION)
+        changed['settings_file'] = str(settings_path(store))
+    if reset:
+        changed['reset'] = True
+    return changed
+
+
+def view(store, session=None, how=None, changed=None):
+    result = dict(effective(store, session), session=session, session_from=how)
+    if result['engine']:
+        result['korean_voice'] = pick(result['engine'], True, result['voice'])
+    else:
+        result['note'] = 'No speech engine found (macOS say, espeak-ng or espeak): nothing is read aloud.'
+    if changed:
+        result['changed'] = changed
+    return result
+
+
+def say_now(store, text, voice=None):
+    """cosmos-orbit voice say TEXT: read it now, queued like an answer (a check of the voice and the engine)."""
+    path = engine()
+    if not path:
+        raise ValueError('No speech engine found (macOS say, espeak-ng or espeak)')
+    korean = bool(HANGUL.search(text))
+    wanted = voice or effective(store)['voice']
+    return {'pid': spawn(store.home, {'session': 'cli', 'text': text, 'engine': path, 'korean': korean,
+                                      'voice': wanted}),
+            'voice': pick(path, korean, wanted), 'engine': path}
+
+
+if __name__ == '__main__':
+    _speak(json.loads(sys.argv[1]))
