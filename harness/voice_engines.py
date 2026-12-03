@@ -8,13 +8,14 @@ An engine is data: ENGINES below, or your own under settings.json "voice" -> "en
 listed one there changes only what you give, its voice say). Its kind (tts or stt); what it installs (Python packages,
 in an environment of its own under <home>/voice/engines/NAME, never Orbit's or the system's); the steps that fetch its
 model (prepare); and the argv that does the work:
-  speak:      {text} {wav} {lang} {voice}   writes the audio file {wav}
+  speak:      {text} {wav} {lang} {voice}   writes the audio file {wav}; its voice and the voices it has (voices)
   transcribe: {audio} {out} {lang}          writes {out}/<the audio's stem>.txt
 with {dir} the engine's folder, {bin} its environment's bin and {model} its model. Nothing of it comes with Orbit: say
 speaks until `cosmos-orbit voice install NAME`, which installs, fetches the model, checks with one Korean line and
 selects it; `voice use NAME` picks another, `voice remove NAME` deletes one. An engine that sends what it reads out
 of this machine (sends_out) is installed and selected only with --allow-remote. A selected engine that is missing or
-fails is not silence: the line is read by say (voice.py).
+fails is not silence: the line is read by say (voice.py). `voice --voice NAME` picks the voice of the engine that
+reads now (supertonic: F1-F5, M1-M5; say: a macOS voice), `voice say --voice NAME "…"` tries one for a line.
 
 Measured on an M4 Pro, 2026-12-03, reading "루미 위젯 세션이 답을 기다려요. 92번 PR을 머지하고 설치할까요?", each engine's audio
 written back by Whisper large-v3-turbo:
@@ -50,7 +51,7 @@ ENGINES = {
         'packages': ['supertonic==1.3.1'], 'env': {'SUPERTONIC_CACHE_DIR': '{dir}/models'},
         'prepare': [['{bin}/supertonic', 'download']],
         'speak': ['{bin}/supertonic', 'tts', '{text}', '-o', '{wav}', '--lang', '{lang}', '--voice', '{voice}'],
-        'voice': 'F1', 'ext': 'wav',
+        'voice': 'F1', 'voices': ['F1', 'F2', 'F3', 'F4', 'F5', 'M1', 'M2', 'M3', 'M4', 'M5'], 'ext': 'wav',
         'note': 'its repository was archived in 2026-09 (Supertone dissolved); the code and the weights keep working'},
     'whisper': {
         'kind': 'stt', 'title': 'Whisper large-v3-turbo on Apple Silicon (mlx-whisper)', 'license': 'MIT',
@@ -161,7 +162,29 @@ def runner(store, kind, section=None):
     base = _base(store.home, name, spec)
     return {'name': name, 'kind': kind, 'argv': fill(spec.get('speak' if kind == 'tts' else 'transcribe') or [], base),
             'env': _env(store.home, name, spec), 'ext': spec.get('ext') or 'wav', 'voice': spec.get('voice') or '',
-            'voice_other': spec.get('voice_other') or spec.get('voice') or ''}
+            'voice_other': spec.get('voice_other') or spec.get('voice') or '', 'voices': list(spec.get('voices') or [])}
+
+
+def speaker(store, section=None):
+    """The engine that reads now when it is not say: (name, spec), or None (say chosen, or an unknown name)."""
+    section = _section(store) if section is None else section
+    name = selected(section, 'tts')
+    spec = catalog(section=section).get(name or '')
+    if not spec or spec.get('builtin') or spec.get('kind') != 'tts':
+        return None
+    return name, spec
+
+
+def voice_named(name, spec, wanted):
+    """The engine's own name for a voice asked for (any case), checked against its list when it has one."""
+    wanted = str(wanted or '').strip()
+    listed = [str(v) for v in spec.get('voices') or []]
+    if not wanted or not listed:
+        return wanted
+    for one in listed:
+        if one.lower() == wanted.lower():
+            return one
+    raise ValueError('%s reads with %s; not %s' % (name, ', '.join(listed), wanted))
 
 
 def render(run, text, korean, where, timeout=60):
@@ -372,7 +395,7 @@ def listing(store):
         row = {'name': name, 'kind': spec.get('kind'), 'title': spec.get('title') or '',
                'installed': installed(store.home, name, spec), 'selected': selected(section, spec.get('kind')) == name,
                'runs_here': supported(spec)}
-        for key in ('size', 'license', 'sends_out', 'note'):
+        for key in ('size', 'license', 'sends_out', 'note', 'voice', 'voices'):
             if spec.get(key):
                 row[key] = spec[key]
         record = folder(store.home, name) / 'installed.json'

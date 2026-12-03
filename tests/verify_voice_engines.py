@@ -18,6 +18,9 @@ engine, a fake listening engine, a fake player and a fake say; nothing is said a
    are answered by Orbit (the off is still said); controls: "음성 파일 꺼내 줘" and a long prompt go on to the model
 ⑨ a Bluetooth lead-in: silence before a WAV line; an mp3 is played as it is
 ⑩ listening: a listening engine writes what was said; one that fails says so
+⑪ the voice is the reading engine's: --voice sets that engine's voice from its own list (any case; another is refused,
+   naming the list), status shows it, the real Stop hook reads with it, voice say --voice tries one for a line, ""
+   goes back to its own; control: with say reading, --voice sets say's voice
 """
 import json
 import os
@@ -196,6 +199,55 @@ check('③ say says nothing', not [e for e in got if e['who'] == 'say'], got)
 check('③ the line files are cleaned up', not list((home / 'voice' / 'lines').glob('line.*')),
       list((home / 'voice' / 'lines').glob('*')))
 
+# ⑪ the voice is the reading engine's: --voice sets it there, from its own list when it has one
+before_say_voice = section().get('voice')
+
+
+def with_voices(section_):
+    section_['engines']['fake']['voices'] = ['V1', 'V3']
+update_settings(store, with_voices, 'voice')
+done = cli('--voice', 'v3')
+shown = json.loads(done.stdout) if done.returncode == 0 else {}
+check("⑪ --voice with an engine reading sets that engine's voice (its list, any case), not say's",
+      done.returncode == 0 and section()['engines']['fake'].get('voice') == 'V3'
+      and section().get('voice') == before_say_voice, (done.stdout + done.stderr, section()))
+check("⑪ status names the engine's voice and its list, not say's", shown.get('korean_voice') == 'V3 (fake)'
+      and shown.get('voice') == 'V3' and shown.get('voices') == ['V1', 'V3'], shown)
+reset()
+hook('stop', dict(STOP, session_id='e-v1'))
+got = events(2)
+check('⑪ the real Stop hook reads with it', [e['voice'] for e in got if e['who'] == 'tts'] == ['V3'], got)
+done = cli('--voice', 'Yuna')
+check('⑪ a voice not in its list is refused, naming the list, and nothing changes', done.returncode != 0
+      and 'V1, V3' in done.stdout + done.stderr and section()['engines']['fake'].get('voice') == 'V3',
+      done.stdout + done.stderr)
+reset()
+done = cli('say', '목소리 시험입니다.', '--voice', 'v1')
+got = events(2)
+check('⑪ voice say --voice tries another voice for one line and leaves the setting', done.returncode == 0
+      and json.loads(done.stdout).get('voice') == 'V1' and [e['voice'] for e in got if e['who'] == 'tts'] == ['V1']
+      and section()['engines']['fake'].get('voice') == 'V3', (done.stdout + done.stderr, got))
+done = cli('--voice', '')
+check('⑪ "" removes the voice it was given, the engine\'s other keys kept', done.returncode == 0
+      and 'voice' not in section()['engines']['fake'] and section()['engines']['fake'].get('speak'), section())
+
+
+def reading(name):
+    def apply(section_):
+        section_['tts'] = name
+    update_settings(store, apply, 'voice')
+reading('supertonic')                                  # a listed engine: its voice is set beside its listing
+done = cli('--voice', 'f3')
+check('⑪ a listed engine (supertonic): --voice f3 is kept as F3 beside it, its listing untouched', done.returncode == 0
+      and section()['engines'].get('supertonic') == {'voice': 'F3'}
+      and voice_engines.catalog(store)['supertonic']['voice'] == 'F3'
+      and voice_engines.ENGINES['supertonic']['voice'] == 'F1', (done.stdout + done.stderr, section()))
+done = cli('--voice', '')
+check('⑪ and "" goes back to its own voice (F1), leaving nothing behind', done.returncode == 0
+      and 'supertonic' not in section()['engines'] and voice_engines.catalog(store)['supertonic']['voice'] == 'F1',
+      section())
+reading('fake')
+
 # ④ never silence
 reset()
 hook('stop', dict(STOP, session_id='e-2'), FAKE_TTS_FAIL='1')
@@ -233,6 +285,12 @@ cli('use', 'fake')
 done = cli('remove', 'fake')
 check('⑥ remove deletes the folder and say speaks again', done.returncode == 0 and not where.exists()
       and section().get('tts') is None and json.loads(done.stdout)['now'] == {'tts': 'say'}, done.stdout + done.stderr)
+done = cli('--voice', 'Flo')
+check("⑪ control: with say reading, --voice sets say's voice", done.returncode == 0 and section().get('voice') == 'Flo'
+      and json.loads(done.stdout).get('voice') == 'Flo' and 'say_if_it_fails' not in json.loads(done.stdout),
+      done.stdout + done.stderr)
+cli('--voice', '')
+check('⑪ control: and "" removes it', section().get('voice') is None, section())
 done = cli('remove', 'say')
 check('⑥ say cannot be removed', done.returncode != 0 and 'built in' in done.stdout + done.stderr)
 done = cli('use', 'nothing-like-it')

@@ -932,8 +932,14 @@ def configure(store, scope, session=None, mode=None, voice=None, sentences=None,
         if sentences_value(sentences) is None:
             raise ValueError('--sentences takes a number from 1 to 20')
         changed['sentences'] = sentences_value(sentences)
+    reader = None
     if voice is not None:
         changed['voice'] = str(voice).strip()
+        from .voice_engines import speaker, voice_named
+        reader = speaker(store)                        # an engine reads now: the voice is that engine's, from its list
+        if reader:
+            changed['voice'] = voice_named(reader[0], reader[1], changed['voice'])
+            changed['voice_of'] = reader[0]
     if scope == 'session' and ('mode' in changed or reset):
         if not session:
             raise ValueError('No session here; add --global, or --session ID')
@@ -950,7 +956,22 @@ def configure(store, scope, session=None, mode=None, voice=None, sentences=None,
                 for key in ('mode', 'voice', 'sentences'):
                     section.pop(key, None)
             for key, value in globals_.items():
-                if key == 'voice' and not value:
+                if key == 'voice' and reader:
+                    engines = section.get('engines') if isinstance(section.get('engines'), dict) else {}
+                    entry = engines.get(reader[0]) if isinstance(engines.get(reader[0]), dict) else {}
+                    if value:
+                        entry['voice'] = value
+                    else:
+                        entry.pop('voice', None)        # back to the engine's own default
+                    if entry:
+                        engines[reader[0]] = entry
+                    else:
+                        engines.pop(reader[0], None)
+                    if engines:
+                        section['engines'] = engines
+                    else:
+                        section.pop('engines', None)
+                elif key == 'voice' and not value:
                     section.pop('voice', None)
                 else:
                     section[key] = value
@@ -969,7 +990,15 @@ def view(store, session=None, how=None, changed=None):
         result['microphone'] = audio.device('input')
     if result['engine']:
         result['korean_voice'] = pick(result['engine'], True, result['voice'])
-    else:
+    tts = _tts(store)
+    if tts:                                            # an engine reads: its voice is the one heard; say only if it fails
+        if result.get('korean_voice'):
+            result['say_if_it_fails'] = result['korean_voice']
+        result['voice'] = tts.get('voice') or None
+        result['korean_voice'] = '%s (%s)' % (tts.get('voice') or 'its default voice', tts['name'])
+        if tts.get('voices'):
+            result['voices'] = tts['voices']
+    elif not result['engine']:
         result['note'] = 'No speech engine found (macOS say, espeak-ng or espeak): nothing is read aloud.'
     if changed:
         result['changed'] = changed
@@ -983,11 +1012,16 @@ def say_now(store, text, voice=None):
     if not path and not tts:
         raise ValueError('No speech engine found (macOS say, espeak-ng or espeak; or cosmos-orbit voice install NAME)')
     korean = bool(HANGUL.search(text))
-    wanted = voice or effective(store)['voice']
+    if tts and voice:                                  # this line only, in another of the engine's voices
+        from .voice_engines import catalog, voice_named
+        named = voice_named(tts['name'], catalog(store).get(tts['name']) or {}, voice)
+        tts = dict(tts, voice=named, voice_other=named)
+    wanted = (None if tts else voice) or effective(store)['voice']
+    heard = (tts.get('voice') if korean else tts.get('voice_other')) if tts else None
     return {'pid': spawn(store.home, {'session': 'cli', 'text': text, 'engine': path, 'korean': korean,
                                       'voice': wanted, 'tts': tts}),
-            'tts': (tts or {}).get('name') or 'say', 'voice': pick(path, korean, wanted) if path else None,
-            'engine': path}
+            'tts': (tts or {}).get('name') or 'say',
+            'voice': (heard or None) if tts else (pick(path, korean, wanted) if path else None), 'engine': path}
 
 
 if __name__ == '__main__':

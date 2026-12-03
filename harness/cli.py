@@ -171,8 +171,9 @@ def main(argv=None):
     voice_cmd.add_argument('--session', nargs='?', const='', default=None, metavar='ID',
                            help='this session (default) or the one named; stop: only its speech')
     voice_cmd.add_argument('--global', dest='global_default', action='store_true', help='every session (<home>/settings.json)')
-    voice_cmd.add_argument('--voice', dest='voice_name', help='the voice to read with (global; default: Yuna for Korean, '
-                           'else the system voice; "" removes it)')
+    voice_cmd.add_argument('--voice', dest='voice_name', help='the voice to read with, for the engine that reads now '
+                           '(global; supertonic: F1-F5, M1-M5, built in F1; say: a macOS voice, built in Yuna for '
+                           'Korean; "" goes back to the built-in one); say: this line only')
     voice_cmd.add_argument('--sentences', type=int, help='how many sentences of an answer are read (global; built in 3)')
     listen_cmd = sub.add_parser('listen', help='Orbit\'s own listening, once: record from the microphone until you '
                                                'stop (hold: Enter here, or let go of the shortcut; listen: the words '
