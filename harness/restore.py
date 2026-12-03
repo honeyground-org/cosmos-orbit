@@ -667,10 +667,20 @@ def _pane_of(store, session):
 
 
 def cut_for(store, session, boot=None, now=None):
-    """The session the restart cut off in this session's pane, unless the user chose to start afresh there."""
+    """The session the restart cut off in this session's pane, for the session that held the pane at its own start
+    (§here_note), unless the user chose to start afresh there.
+
+    Only the holder: a session already open when this version was installed holds no pane, and its own row is all the
+    pane shows since the boot (a session before it there ended with /clear or /exit and left none), so it read as the
+    first in the pane and was told at its next prompt that the session the restart cut off there was to be taken up
+    (measured 2026-12-03: this module's own session, working in its pane since the day before)."""
     if not session or os.environ.get(TAKE_UP_ENV) == 'declined':
         return None
-    return cut_here(store, _pane_of(store, session), session=session, boot=boot, now=now)
+    boot = boot_time() if boot is None else boot
+    pane = _pane_of(store, session)
+    if not pane or not boot or store.preference(PANE_HELD_KEY + pane) != '%d:%s' % (int(boot), session):
+        return None
+    return cut_here(store, pane, session=session, boot=boot, now=now)
 
 
 def here_line(row, boot=None):
