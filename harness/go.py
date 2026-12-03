@@ -26,6 +26,7 @@ that session as usual. A prompt without the word 세션 (or 작업 공간, 칸, 
 """
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -69,6 +70,88 @@ def _run(argv, environ, timeout=5):
     except (OSError, subprocess.SubprocessError):
         return None, ''
     return done.returncode, done.stdout
+
+
+ACCESS_FILE = 'cmux-access.json'     # under <home>/voice: each pane's pass to the cmux socket (0600)
+ACCESS_KEEP = 24
+ACCESS_REFRESH = 600                 # a pane's pass already kept is written again only after this many seconds
+
+
+def _access_path(home):
+    return Path(home) / 'voice' / ACCESS_FILE
+
+
+def _access_read(home):
+    try:
+        data = json.loads(_access_path(home).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in data.items() if isinstance(v, dict) and v.get('capability')} if isinstance(data, dict) else {}
+
+
+def _access_write(home, data):
+    path = _access_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    keep = dict(sorted(data.items(), key=lambda kv: -(kv[1].get('at') or 0))[:ACCESS_KEEP])
+    temp = path.with_name(path.name + '.%d.tmp' % os.getpid())
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8') as out:
+        json.dump(keep, out)
+    os.replace(str(temp), str(path))
+
+
+def remember_access(home, environ=None, now=None):
+    """In a cmux pane (Orbit's hooks run there): keep the pass cmux gave this pane (CMUX_SOCKET_CAPABILITY), so that
+    Orbit's own listening, a login item outside cmux, can still reach cmux. cmux takes a process by that pass, not by
+    who started it (a login item without it is refused, "cmux 내부에서 시작된 프로세스만"; with it, served), so no cmux
+    setting is changed. One entry a pane, newest kept, in a 0600 file under the 0700 Orbit home. True when written."""
+    env = os.environ if environ is None else environ
+    capability, surface = env.get('CMUX_SOCKET_CAPABILITY'), env.get('CMUX_SURFACE_ID') or env.get('CMUX_PANEL_ID')
+    if not capability or not surface:
+        return False
+    now = time.time() if now is None else now
+    data = _access_read(home)
+    old = data.get(surface) or {}
+    if old.get('capability') == capability and now - (old.get('at') or 0) < ACCESS_REFRESH:
+        return False
+    data[surface] = {'capability': capability, 'socket': env.get('CMUX_SOCKET_PATH') or '',
+                     'cli': env.get('CMUX_BUNDLED_CLI_PATH') or '', 'at': now}
+    _access_write(home, data)
+    return True
+
+
+def lend_access(home, environ=None, run=None):
+    """Outside cmux (no pass of its own): the newest pass a pane left that cmux still takes, set in environ (os.environ
+    by default, so every cmux call this process makes carries it). A pass cmux refuses (its pane closed, cmux
+    restarted) is dropped. Returns the pane whose pass is lent, or None (inside a pane, or none taken)."""
+    env = os.environ if environ is None else environ
+    if env.get('CMUX_SOCKET_CAPABILITY'):
+        return None
+    data = _access_read(home)
+    dropped = []
+    lent = None
+    for surface, entry in sorted(data.items(), key=lambda kv: -(kv[1].get('at') or 0)):
+        trial = dict(env, CMUX_SOCKET_CAPABILITY=entry['capability'])
+        if entry.get('socket'):
+            trial['CMUX_SOCKET_PATH'] = entry['socket']
+        if entry.get('cli') and not trial.get('CMUX_BUNDLED_CLI_PATH'):
+            trial['CMUX_BUNDLED_CLI_PATH'] = entry['cli']
+        path = cli(trial)
+        if not path:
+            break
+        code, _ = (run or _run)([path, '--json', 'tree'], trial)
+        if code == 0:
+            for key in ('CMUX_SOCKET_CAPABILITY', 'CMUX_SOCKET_PATH', 'CMUX_BUNDLED_CLI_PATH'):
+                if trial.get(key):
+                    env[key] = trial[key]
+            lent = surface
+            break
+        dropped.append(surface)
+    if dropped:
+        for surface in dropped:
+            data.pop(surface, None)
+        _access_write(home, data)
+    return lent
 
 
 def title_of(text):

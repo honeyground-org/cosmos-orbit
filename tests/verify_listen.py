@@ -31,7 +31,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 for name in ('ORBIT', 'COSMOS_ORBIT', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'TMUX', 'TMUX_PANE',
-             'CMUX_SURFACE_ID', 'CMUX_PANEL_ID', 'CMUX_WORKSPACE_ID', 'CMUX_BUNDLED_CLI_PATH', 'CLAUDE_PROJECT_DIR'):
+             'CMUX_SURFACE_ID', 'CMUX_PANEL_ID', 'CMUX_WORKSPACE_ID', 'CMUX_BUNDLED_CLI_PATH', 'CLAUDE_PROJECT_DIR',
+             'CMUX_SOCKET_CAPABILITY', 'CMUX_SOCKET_PATH'):
     os.environ.pop(name, None)
 os.environ['ORBIT_VOICE'] = 'off'                   # nothing said aloud from this run
 os.environ['ORBIT_LISTEN_CUES'] = 'off'
@@ -413,5 +414,50 @@ if os.environ.get('ORBIT_LISTEN_REAL') == '1' and sys.platform == 'darwin':
           (noted, pressed.stderr, log_text[-300:], started))
 
 store.close()
+# ⑬ outside cmux (a login item) with cmux's own setting untouched: a pane's pass, kept by the hook, is lent
+from harness import go  # noqa: E402
+GUARD = WORK / 'cmux-guarded'
+GUARD.write_text('''#!/usr/bin/env python3
+import os, sys
+if os.environ.get('CMUX_SOCKET_CAPABILITY') != 'pass-live':
+    print('Error: ERROR: 액세스 거부됨 - cmux 내부에서 시작된 프로세스만 연결할 수 있습니다', file=sys.stderr)
+    sys.exit(1)
+os.execv(sys.argv[0].replace('cmux-guarded', 'cmux'), [sys.argv[0]] + sys.argv[1:])
+''')
+GUARD.chmod(0o755)
+world(active='A1', A1=CLAUDE)
+access_home = WORK / 'access'
+outside = dict(os.environ, PATH='/usr/bin:/bin', CMUX_BUNDLED_CLI_PATH=str(GUARD))
+check('⑬ control: outside cmux with no pass kept, cmux refuses (no layout)',
+      go.lend_access(access_home, dict(outside)) is None and go.layout(dict(outside)) is None)
+pane_env = {'CMUX_SOCKET_CAPABILITY': 'pass-dead', 'CMUX_SURFACE_ID': 'S-old', 'CMUX_BUNDLED_CLI_PATH': str(GUARD)}
+check('⑬ a pane\'s hook keeps its pass', go.remember_access(access_home, pane_env, now=100.0))
+go.remember_access(access_home, dict(pane_env, CMUX_SOCKET_CAPABILITY='pass-live', CMUX_SURFACE_ID='S-new'), now=50.0)
+go.remember_access(access_home, dict(pane_env, CMUX_SOCKET_CAPABILITY='pass-dead2', CMUX_SURFACE_ID='S-gone'), now=200.0)
+kept = access_home / 'voice' / go.ACCESS_FILE
+check('⑬ kept in a 0600 file, one entry a pane', kept.exists() and oct(kept.stat().st_mode & 0o777) == '0o600'
+      and set(json.loads(kept.read_text())) == {'S-old', 'S-new', 'S-gone'}, kept.read_text() if kept.exists() else '')
+check('⑬ the same pass again soon is not written again', not go.remember_access(access_home, pane_env, now=160.0))
+lent_env = dict(outside)
+lent = go.lend_access(access_home, lent_env)
+check('⑬ outside cmux: the newest pass cmux takes is lent (refused ones dropped)', lent == 'S-new'
+      and lent_env.get('CMUX_SOCKET_CAPABILITY') == 'pass-live'
+      and set(json.loads(kept.read_text())) == {'S-new'}, (lent, kept.read_text()))
+view = go.layout(lent_env)
+check('⑬ and with it cmux answers: the keyboard\'s pane is found', bool(view) and view['active']['surface'] == 'A1', view)
+inside = dict(outside, CMUX_SOCKET_CAPABILITY='its-own')
+check('⑬ control: a process inside a pane keeps its own pass', go.lend_access(access_home, inside) is None
+      and inside['CMUX_SOCKET_CAPABILITY'] == 'its-own')
+real_hook_home = WORK / 'access-hook'
+done = subprocess.run([sys.executable, '-m', 'harness.cli', '--home', str(real_hook_home), 'hook', 'session-start',
+                       '--host', 'claude'], input=json.dumps({'session_id': 'h-1', 'cwd': str(WORK)}),
+                      capture_output=True, text=True, timeout=60, cwd=str(WORK),
+                      env=dict(os.environ, PYTHONPATH=str(ROOT), CMUX_SOCKET_CAPABILITY='pass-live',
+                               CMUX_SURFACE_ID='S-hook', CMUX_BUNDLED_CLI_PATH=str(GUARD)))
+hooked = real_hook_home / 'voice' / go.ACCESS_FILE
+check('⑬ the real hook keeps the pane\'s pass', hooked.exists()
+      and json.loads(hooked.read_text()).get('S-hook', {}).get('capability') == 'pass-live',
+      done.stdout + done.stderr)
+
 print('\n%d failed' % len(FAILED) if FAILED else '\nall passed')
 sys.exit(1 if FAILED else 0)

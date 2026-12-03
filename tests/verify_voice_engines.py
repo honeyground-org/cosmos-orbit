@@ -386,6 +386,29 @@ try:
 except RuntimeError as error:
     failed = 'fake-stt failed' in str(error)
 check('⑩ control: one that fails says so', failed)
+FAKE_STT_JSON = script(WORK / 'fake-stt-json', '''
+import json, os, sys
+audio, out = sys.argv[1:3]
+said, chance = os.environ.get('FAKE_STT_SAID', '감사합니다.'), float(os.environ.get('FAKE_STT_PROB', '0.18'))
+words = [{'word': ' ' + w, 'probability': chance} for w in said.split()]
+json.dump({'text': ' ' + said, 'segments': [{'text': ' ' + said, 'no_speech_prob': 0.0, 'words': words}]},
+          open(os.path.join(out, os.path.splitext(os.path.basename(audio))[0] + '.json'), 'w'), ensure_ascii=False)
+''')
+run_json = {'name': 'fake-json', 'argv': [FAKE_STT_JSON, '{audio}', '{out}'], 'env': {}}
+details = {}
+heard_text = voice_engines.transcribe(run_json, WORK / 'noise.wav', True, WORK / 'stt3', details=details)
+check('⑩ every word below the floor (a noise written as "감사합니다." at 0.18): nothing heard, what it wrote noted',
+      heard_text == '' and details.get('dropped') == '감사합니다.', (heard_text, details))
+details = {}
+heard_text = voice_engines.transcribe(dict(run_json, env={'FAKE_STT_PROB': '1.0'}), WORK / 'said.wav', True,
+                                      WORK / 'stt4', details=details)
+check('⑩ control: the same words said (1.00) are kept', heard_text == '감사합니다.' and not details, (heard_text, details))
+heard_text = voice_engines.transcribe(dict(run_json, env={'FAKE_STT_SAID': '루미 위젯으로 옮겨줘.', 'FAKE_STT_PROB': '0.9'}),
+                                      WORK / 'move.wav', True, WORK / 'stt5')
+check('⑩ control: a short command said is kept', heard_text == '루미 위젯으로 옮겨줘.', heard_text)
+check('⑩ whisper writes JSON with word probabilities',
+      '--word-timestamps' in voice_engines.ENGINES['whisper']['transcribe']
+      and 'json' in voice_engines.ENGINES['whisper']['transcribe'])
 
 # the real round trip, when a home with them installed is named
 REAL = os.environ.get('ORBIT_VOICE_REAL_HOME')
@@ -405,6 +428,28 @@ if REAL:
         alike = difflib.SequenceMatcher(None, back, sentence).ratio()
         check('real: supertonic says it (%.1f s) and whisper writes it back (%.1f s), %.0f%% alike: %s'
               % (spoke, time.time() - started, alike * 100, back), alike >= 0.85, back)
+        import random
+        noise = WORK / 'real' / 'pink.wav'
+        rows, total, frames = [0.0] * 8, 0.0, bytearray()
+        random.seed(7)
+        for i in range(16000 * 6):                     # pink noise (Voss): a room, no words
+            k = (i & -i).bit_length() % 8 if i else 0
+            total -= rows[k]
+            rows[k] = random.uniform(-1, 1)
+            total += rows[k]
+            frames += int(max(-1.0, min(1.0, total / 8)) * 650).to_bytes(2, 'little', signed=True)
+        with wave.open(str(noise), 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(bytes(frames))
+        details = {}
+        back = voice_engines.transcribe(listen, noise, True, WORK / 'real', details=details)
+        check('real: 6 s of pink noise is not written as words (dropped: %r)' % details.get('dropped'), back == '',
+              (back, details))
+        thanks = voice_engines.render(speak, '감사합니다.', True, WORK / 'real')
+        back = voice_engines.transcribe(listen, thanks, True, WORK / 'real')
+        check('real: control: "감사합니다." said is kept: %s' % back, '감사합니다' in back, back)
     else:
         check('real: supertonic and whisper chosen in ORBIT_VOICE_REAL_HOME', False, (speak, listen))
 

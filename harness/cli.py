@@ -517,6 +517,11 @@ def main(argv=None):
         except ValueError:
             payload = {}
         try:
+            try:
+                from .go import remember_access
+                remember_access(store.home)             # this pane's pass to cmux, for Orbit's listening outside it
+            except Exception:  # noqa: BLE001 - never in a hook's way
+                pass
             output = None
             if args.event == 'prompt':
                 output = _voice_prompt(store, payload, args.host)

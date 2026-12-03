@@ -363,6 +363,11 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
     from . import voice_engines
     env = os.environ if environ is None else environ
     home = Path(store.home)
+    try:
+        from .go import lend_access
+        lend_access(home, env)                          # a login item outside cmux: a pane's pass (go.py)
+    except Exception:  # noqa: BLE001 - without it the words still go to the clipboard
+        pass
     how = how_value(how) or how_now(store)
     if how not in HOWS:
         raise ValueError('How to listen is hold or listen')
@@ -375,8 +380,13 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
             return {'did': 'no engine', 'said': line, 'reason': 'No STT engine chosen and ready: cosmos-orbit voice '
                                                               'install whisper (it is chosen once installed)'}
 
+        made_up = {}
+
         def transcriber(path):
-            return voice_engines.transcribe(engine, path, korean, where=path.parent)
+            made_up.pop('dropped', None)
+            return voice_engines.transcribe(engine, path, korean, where=path.parent, details=made_up)
+    else:
+        made_up = {}
     (home / 'voice').mkdir(parents=True, exist_ok=True)
     stop, marker = stop_file(home), recording_file(home)
     if stopped is None:
@@ -431,6 +441,8 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
     finally:
         shutil.rmtree(str(folder), ignore_errors=True)
     heard = ' '.join(str(heard or '').split())
+    if made_up.get('dropped'):
+        result['dropped'] = made_up['dropped']          # every word below the engine's floor: made up from a noise
     if QUIET_WORDS.match(heard) and ear.voice < 1.5:
         result['dropped'] = heard                       # what Whisper writes for a short noise, not words
         heard = ''

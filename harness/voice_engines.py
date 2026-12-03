@@ -60,7 +60,7 @@ ENGINES = {
         'model': 'mlx-community/whisper-large-v3-turbo',
         'prepare': [['{bin}/python', '-c', 'from huggingface_hub import snapshot_download as get; get("{model}")']],
         'transcribe': ['{bin}/mlx_whisper', '{audio}', '--model', '{model}', '--language', '{lang}', '--output-dir',
-                       '{out}', '--output-format', 'txt', '--verbose', 'False']},
+                       '{out}', '--output-format', 'json', '--word-timestamps', 'True', '--verbose', 'False']},
     'edge': {
         'kind': 'tts', 'title': "Microsoft Edge's neural voices (edge-tts): each line is sent to Microsoft",
         'license': 'edge-tts is LGPL-3.0; the voices are a Microsoft service', 'size': 'a few MB', 'python': '>=3.9',
@@ -210,8 +210,28 @@ def render(run, text, korean, where, timeout=60):
     return out
 
 
-def transcribe(run, audio, korean=True, where=None, timeout=120):
-    """What was said in an audio file, by an engine (runner() of kind stt). Raises RuntimeError when it fails."""
+WORD_FLOOR = 0.5   # every word below this: words made up from a noise, not said (measured on an M4 Pro, 2026-12-03:
+                   # pink noise written as "감사합니다." at 0.18; the same said by Supertonic 1.00; "루미 위젯으로 옮겨줘"
+                   # 0.88-0.98; Whisper's no_speech_prob was 0 for all of them in mlx-whisper, so it cannot tell)
+
+
+def heard_of(data):
+    """(text, dropped) from an engine's JSON (segments, their words with a probability): the words, or '' and what
+    was written when every word is below WORD_FLOOR."""
+    segments = data.get('segments') if isinstance(data, dict) else None
+    segments = segments if isinstance(segments, list) else []
+    text = ''.join(str(s.get('text') or '') for s in segments if isinstance(s, dict)).strip() \
+        or str((data or {}).get('text') or '').strip()
+    words = [w for s in segments if isinstance(s, dict) for w in (s.get('words') or []) if isinstance(w, dict)]
+    chances = [w['probability'] for w in words if isinstance(w.get('probability'), (int, float))]
+    if text and chances and max(chances) < WORD_FLOOR:
+        return '', text
+    return text, None
+
+
+def transcribe(run, audio, korean=True, where=None, timeout=120, details=None):
+    """What was said in an audio file, by an engine (runner() of kind stt). Raises RuntimeError when it fails. An
+    engine writing JSON with word probabilities has its made-up words dropped (heard_of; details['dropped'])."""
     where = Path(where or Path(audio).parent) / ('heard.%d.%d' % (os.getpid(), int(time.time() * 1000)))
     where.mkdir(parents=True, exist_ok=True)              # its own folder: what it writes is the one .txt there
     argv = fill(run['argv'], {'audio': str(audio), 'out': str(where), 'lang': 'ko' if korean else 'en'})
@@ -221,10 +241,19 @@ def transcribe(run, audio, korean=True, where=None, timeout=120):
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError('%s did not run: %s' % (run.get('name'), error))
     written = sorted(where.glob('*.txt'))
-    if done.returncode != 0 or not written:
+    as_json = sorted(where.glob('*.json'))
+    if done.returncode != 0 or not (written or as_json):
         raise RuntimeError('%s failed (exit %s): %s' % (run.get('name'), done.returncode,
                                                          (done.stderr or done.stdout or '').strip()[-300:]))
-    text = written[0].read_text(encoding='utf-8').strip()
+    if as_json:
+        try:
+            text, dropped = heard_of(json.loads(as_json[0].read_text(encoding='utf-8')))
+        except ValueError as error:
+            raise RuntimeError('%s wrote JSON that does not read: %s' % (run.get('name'), error))
+        if dropped and details is not None:
+            details['dropped'] = dropped
+    else:
+        text = written[0].read_text(encoding='utf-8').strip()
     shutil.rmtree(where, ignore_errors=True)
     return text
 
