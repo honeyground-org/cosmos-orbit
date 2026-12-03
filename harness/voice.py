@@ -194,18 +194,58 @@ def utterance(store, payload, host, environ=None, run=None):
         return None
     korean = bool(HANGUL.search(said))
     seen = where(env, run, payload.get('cwd'))
-    if seen['focused']:
-        text = clean(said, settings['sentences'])
-    else:
-        name = re.sub(r'\s*세션$', '', str(seen.get('label') or '')).strip()
-        if korean:
-            text = '%s 세션이 답을 마쳤어요.' % spoken(name) if name else '다른 세션이 답을 마쳤어요.'
+    kind, line = headline(said)
+    name = '' if seen['focused'] else re.sub(r'\s*세션$', '', str(seen.get('label') or '')).strip()
+    if korean:
+        who = ('%s 세션이 ' % spoken(name)) if name else ('' if seen['focused'] else '다른 세션이 ')
+        if kind == 'waits':
+            text = '%s답을 기다려요. %s' % (who, _cut(line, 120 if seen['focused'] else 60))
         else:
-            text = '%s session finished.' % spoken(name) if name else 'Another session finished.'
+            text = ('%s끝났어요.' % who) + ((' ' + _cut(line, 120)) if seen['focused'] and line else '')
+    else:
+        who = ('%s session ' % spoken(name)) if name else ('' if seen['focused'] else 'Another session ')
+        if kind == 'waits':
+            text = '%s%s: %s' % (who, 'waits for you' if who else 'Waiting for you', _cut(line, 120 if seen['focused'] else 60))
+        else:
+            text = ('%sfinished.' % who if who else 'Done.') + ((' ' + _cut(line, 120)) if seen['focused'] and line else '')
+    text = text.strip()
     if not text:
         return None
     return {'session': session, 'text': text, 'engine': settings['engine'], 'korean': korean,
             'voice': settings['voice']}
+
+
+def _cut(text, limit):
+    text = ' '.join(str(text or '').split())
+    return text if len(text) <= limit else text[:limit].rsplit(' ', 1)[0] + '…'
+
+
+def headline(said):
+    """The one line of an answer worth hearing (the user, 2026-12-03: "전체 일이 프롬프트로 보여지는 터미널에 그 내용을
+    다 말할 수는 없는 거고", "세션이 완료되거나 대답을 기다리거나 할때 알려주고"): ('waits', the question it ends with)
+    when it asks the user something (attach.asks_user, the rule Orbit's handoff waits by), else ('done', its first
+    sentence, the conclusion an answer leads with)."""
+    from .attach import asks_user
+    if asks_user(said):
+        prose = [line.strip() for line in str(said or '').splitlines() if line.strip()
+                 and not line.strip().startswith(('|', '\x60\x60\x60'))]
+        asked = clean(prose[-1] if prose else said, 20, 400)
+        parts = [p for p in re.split(r'(?<=[.!?。])\s+', asked) if p.strip()]
+        return 'waits', (parts[-1] if parts else asked)[:200]
+    return 'done', clean(said, 1, 200)
+
+
+def hook_failure(store, payload, host, environ=None, run=None):
+    """A session stopped by an error (Claude Code's StopFailure): one line, wherever you are looking. Returns the pid."""
+    env = os.environ if environ is None else environ
+    settings = effective(store, payload.get('session_id'), env)
+    if settings['mode'] != 'on' or not settings['engine'] or _exec_run(host, payload, env):
+        return None
+    seen = where(env, run, payload.get('cwd'))
+    name = '' if seen['focused'] else re.sub(r'\s*세션$', '', str(seen.get('label') or '')).strip()
+    text = ('%s 세션이 오류로 멈췄어요.' % spoken(name)) if name else '이 세션이 오류로 멈췄어요.'
+    return spawn(store.home, {'session': payload.get('session_id'), 'text': text, 'engine': settings['engine'],
+                              'korean': True, 'voice': settings['voice']})
 
 
 def spoken(text):

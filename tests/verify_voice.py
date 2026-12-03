@@ -293,16 +293,34 @@ base = {'session_id': 'stop-1', 'cwd': str(WORK), 'stop_hook_active': False, 'la
 reset_logs()
 hook('stop', base, cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli'))
 got = heard(1)
-check('⑥ the focused pane reads the start of its answer: three sentences, no code, table, link or path',
-      got == ['PR #90을 열었습니다. 테스트는 모두 통과했습니다. 남은 것은 머지 승인입니다.'], got)
+check('⑥ the focused pane says it is done and its conclusion (the first sentence), not the whole answer',
+      got == ['끝났어요. PR #90을 열었습니다.'], got)
 reset_logs()
 hook('stop', dict(base, session_id='stop-2'), cmux_env('B1', CLAUDE_CODE_ENTRYPOINT='cli'))
 got = heard(1)
-check('⑥ another pane says one line', got == ['루미 위젯 세션이 답을 마쳤어요.'], got)
+check('⑥ another pane says one line', got == ['루미 위젯 세션이 끝났어요.'], got)
 reset_logs()
 hook('stop', dict(base, session_id='stop-3'), cmux_env('C1', CLAUDE_CODE_ENTRYPOINT='cli'))
 got = heard(1)
-check('⑥ a name that ends in 세션 is not said twice', got == ['루미 위젯, 개발 세션이 답을 마쳤어요.'], got)
+check('⑥ a name that ends in 세션 is not said twice', got == ['루미 위젯, 개발 세션이 끝났어요.'], got)
+reset_logs()
+hook('stop', dict(base, session_id='stop-4', last_assistant_message='설치를 마쳤습니다.\n\n| a | b |\n\n#91 도 머지할까요?'),
+     cmux_env('B1', CLAUDE_CODE_ENTRYPOINT='cli'))
+got = heard(1)
+check('⑥ another pane waiting for an answer says so, with its question', got == ['루미 위젯 세션이 답을 기다려요. #91 도 머지할까요?'],
+      got)
+reset_logs()
+hook('stop', dict(base, session_id='stop-5', last_assistant_message='설치를 마쳤습니다. 어느 쪽으로 할까요?'),
+     cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli'))
+got = heard(1)
+check('⑥ the focused pane waiting for an answer reads the question only', got == ['답을 기다려요. 어느 쪽으로 할까요?'], got)
+reset_logs()
+hook('stop-failure', dict(base, session_id='fail-1'), cmux_env('B1', CLAUDE_CODE_ENTRYPOINT='cli'))
+got = heard(1)
+check('⑥ a session stopped by an error says so, wherever you look', got == ['루미 위젯 세션이 오류로 멈췄어요.'], got)
+reset_logs()
+hook('stop-failure', dict(base, session_id='fail-2'), cmux_env('B1', CLAUDE_CODE_ENTRYPOINT='sdk-cli'))
+check('⑥ control: claude -p stopped by an error says nothing', quiet())
 for label, env, payload, host in (
         ('claude -p', cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='sdk-cli'), base, 'claude'),
         ('ORBIT_VOICE=off', cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli', ORBIT_VOICE='off'), base, 'claude')):

@@ -88,6 +88,16 @@ def _voice_stop(store, payload, host, output):
     except Exception as error:  # noqa: BLE001 - never at the cost of the hook
         hook_log(store, 'voice skipped: ' + repr(error)[:200])
 
+def _voice_failure(store, payload, host):
+    """After Orbit's own StopFailure hook: "<session> 세션이 오류로 멈췄어요", wherever you are looking (voice.py)."""
+    from .attach import hook_log
+    try:
+        from .voice import hook_failure
+        hook_failure(store, payload, host)
+    except Exception as error:  # noqa: BLE001 - never at the cost of the hook
+        hook_log(store, 'voice skipped: ' + repr(error)[:200])
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog='cosmos-orbit', description='Keep a native CLI task on goal, recover interruptions and verify its conclusion')
     parser.add_argument('--home', help='Private task store')
@@ -471,6 +481,8 @@ def main(argv=None):
             if args.event == 'stop':
                 sys.stdout.flush()
                 _voice_stop(store, payload, args.host, output)
+            elif args.event == 'stop-failure':
+                _voice_failure(store, payload, args.host)
         finally:
             store.close()
         return 0
