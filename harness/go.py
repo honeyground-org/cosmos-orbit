@@ -10,17 +10,26 @@ What can be named, as cmux shows it (the sidebar on the left, the panes of a wor
   - a workspace by its name in the sidebar ("루미 위젯으로 가 줘"), or its place from the top ("3번으로");
   - a pane by its tab title ("AEO 프롬프트 최적화로 옮겨");
   - "옆 칸" / "다른 칸": the next terminal pane of this workspace; "다음" / "이전": the workspace below or above.
-A name matches when it is a title or a part of one; when no title holds it, by its words, for names a dictation
-spells otherwise ("에어리스 통합" for "Aeris 통합": "통합" meets one title only). A name that matches nothing lets the
-prompt on unchanged, so "이 함수를 utils로 옮겨 줘" still reaches the model; when several places match equally, they
-are named back and nothing moves. "cosmos-orbit go NAME" does the same from a shell or a Shortcut; "cosmos-orbit go"
-lists what can be named.
+Nobody says an id. The user, 2026-12-03: "우리는 아이디를 알수는 없어. 그래서 어떤 작업 세션으로 이동해라고만 해도
+알수가 있어야해. 그래서 잘 모르면 다시 질문을 하고. 맞으면 이동을 하고 맞는지 확인이 필요하면 여기 어떤 어떤 작업을 하는
+세션이 맞나요? 라는 식으로 확답을 하도록". So a session is also named by what it works on: its Orbit task's goal and the
+user's last request in it (restore.py reads both), beside its tab title. Three answers, by how sure the name is:
+  - sure (a title, or a part of one, names one place): moved, and said so;
+  - likely (one place, by some of its words or its work only): moved, then asked "여기는 '…' 작업을 하는 세션이에요.
+    맞나요?" — "맞아" keeps it, "아니야" moves on to the next likely place (back to where you were when none is left);
+  - unsure (several alike, or a session asked for that nothing names): nothing moves, the places are read out
+    numbered with their work ("1번 루미 위젯, 위젯 디자인 …"), and "2번" or a name answers.
+The question waits three minutes for its answer, in the pane that will hear it; anything else said there goes on to
+that session as usual. A prompt without the word 세션 (or 작업 공간, 칸, 탭, "…하던/하는") moves only by a title, so
+"이 함수를 utils로 옮겨 줘" still reaches the model. "cosmos-orbit go NAME" does the same from a shell or a Shortcut;
+"cosmos-orbit go" lists what can be named, with each pane's work.
 """
 import json
 import os
 import re
 import shutil
 import subprocess
+import time
 
 HANGUL = re.compile(r'[가-힣]')
 MAX_PROMPT = 40                     # a move is a short line; a longer prompt is work for the model
@@ -77,7 +86,8 @@ def layout(environ=None, run=None):
     for window in sorted(tree.get('windows') or [], key=lambda w: (not w.get('current'), w.get('index') or 0)):
         ordered = sorted(window.get('workspaces') or [], key=lambda w: w.get('index') or 0)
         for number, workspace in enumerate(ordered, 1):
-            terminals = [{'id': surface['id'], 'title': title_of(surface.get('title')), 'pane': pane.get('id')}
+            terminals = [{'id': surface['id'], 'title': title_of(surface.get('title')), 'pane': pane.get('id'),
+                          'focused': bool(pane.get('focused') and surface.get('selected_in_pane', True))}
                          for pane in workspace.get('panes') or [] for surface in pane.get('surfaces') or []
                          if surface.get('type') == 'terminal' and surface.get('id')]
             workspaces.append({'id': workspace.get('id'), 'title': ' '.join(str(workspace.get('title') or '').split()),
@@ -106,8 +116,12 @@ def place(view, surface):
     return None, None
 
 
+EXPLICIT = re.compile(r'세션|작업\s*공간|칸|탭|하던|하는|했던|session|workspace|pane|tab', re.I)
+
+
 def asked(text):
-    """The place a short prompt asks to move to (its words, as said), or None when it asks for anything else."""
+    """{'target': the place a short prompt asks to move to, as said; 'explicit': it says it is a session (세션, 칸,
+    "…하던"), so its work may name it and an unknown name is asked back}, or None for anything else."""
     text = ' '.join(str(text or '').split()).strip().rstrip('.!?。')
     if not text or len(text) > MAX_PROMPT:
         return None
@@ -115,9 +129,10 @@ def asked(text):
     if not found:
         return None
     target = found.group('target').strip()
+    explicit = bool(EXPLICIT.search(target))
     if not NEXT_PANE.match(target):
         target = SUFFIX.sub('', target).strip()
-    return target or None
+    return {'target': target, 'explicit': explicit} if target else None
 
 
 def _norm(text):
@@ -147,9 +162,73 @@ def _here(view):
     return place(view, point.get('surface'))
 
 
-def resolve(view, target):
-    """{'workspace', 'terminal' (None: the workspace as it is), 'label'} for the place named, or {'error': why,
-    'candidates': [labels]} when it is out of range or several match, or None when nothing matches."""
+STOP = {'하던', '하는', '했던', '하고', '있는', '작업', '세션', '그', '거', '것', '데', '쪽', '곳', '중인', '중', '일',
+        'the', 'session', 'one', 'that', 'working', 'on'}
+ENDING = re.compile(r'(?:하던거|하던|하는|했던|하고|중인|에서|으로|을|를|이|가|은|는|의|로|에)$')
+
+
+def _terms(target):
+    """The words of a name worth looking for in a session's work: no particles, no "하던", no "세션"."""
+    out = []
+    for word in _words(target):
+        if word in STOP:
+            continue
+        if len(word) > 2:
+            word = ENDING.sub('', word)
+        if word and word not in STOP and (len(word) >= 2 or not HANGUL.search(word)):
+            out.append(word)
+    return out
+
+
+def _coverage(target, *texts):
+    terms = _terms(target)
+    corpus = _norm(' '.join(t for t in texts if t))
+    if not terms or not corpus:
+        return 0.0
+    return sum(1 for term in terms if _norm(term) in corpus) / len(terms)
+
+
+def _units(view):
+    """Every place a name can lead to: a workspace as it is, and each pane of a workspace with several."""
+    units = []
+    for workspace in view['workspaces']:
+        if not workspace['terminals']:
+            continue
+        alone = len(workspace['terminals']) == 1
+        units.append((workspace, None))
+        if not alone:
+            units.extend((workspace, terminal) for terminal in workspace['terminals'])
+    return units
+
+
+def _work_of(workspace, terminal):
+    if terminal is None and len(workspace['terminals']) == 1:
+        terminal = workspace['terminals'][0]
+    return (terminal or {}).get('work') or ''
+
+
+def _about_of(workspace, terminal):
+    if terminal is None and len(workspace['terminals']) == 1:
+        terminal = workspace['terminals'][0]
+    return (terminal or {}).get('about') or ''
+
+
+def _title_of(workspace, terminal):
+    if terminal is None and len(workspace['terminals']) == 1:
+        return workspace['terminals'][0]['title']
+    return (terminal or {}).get('title') or ''
+
+
+def candidate(workspace, terminal):
+    return {'workspace': workspace['id'], 'terminal': terminal['id'] if terminal else None,
+            'label': label(workspace, terminal), 'work': _work_of(workspace, terminal)}
+
+
+def resolve(view, target, explicit=False):
+    """{'tier': 'sure' | 'likely', 'workspace', 'terminal' (None: the workspace as it is), 'label', 'candidates'},
+    {'tier': 'unsure', 'candidates'}, {'error': why} for a number past the end and the like, or None when nothing
+    is named so (the prompt goes on). Titles name a place; a session's work does only when the prompt says it asks
+    for a session (explicit)."""
     workspaces = view['workspaces']
     here_ws, here_t = _here(view)
     window = (here_ws or {}).get('window') or (workspaces[0]['window'] if workspaces else None)
@@ -159,41 +238,58 @@ def resolve(view, target):
         wanted = int(number.group(1))
         for workspace in same_window:
             if workspace['number'] == wanted:
-                return {'workspace': workspace, 'terminal': None, 'label': workspace['title'] or '%d번' % wanted}
-        return {'error': 'range', 'number': wanted, 'count': len(same_window), 'candidates': []}
+                return dict(candidate(workspace, None), tier='sure', workspace=workspace, terminal=None,
+                            label=workspace['title'] or '%d번' % wanted)
+        return {'error': 'range', 'number': wanted, 'count': len(same_window)}
     if NEXT_PANE.match(target):
         if not here_ws or len(here_ws['terminals']) < 2:
-            return {'error': 'no-pane', 'candidates': []}
+            return {'error': 'no-pane'}
         index = next((i for i, t in enumerate(here_ws['terminals']) if t['id'] == here_t['id']), 0)
         terminal = here_ws['terminals'][(index + 1) % len(here_ws['terminals'])]
-        return {'workspace': here_ws, 'terminal': terminal, 'label': terminal['title'] or '옆 칸'}
+        return dict(candidate(here_ws, terminal), tier='sure', workspace=here_ws, terminal=terminal,
+                    label=terminal['title'] or '옆 칸')
     step = 1 if NEXT.match(target) else -1 if PREVIOUS.match(target) else 0
     if step:
         if not here_ws or len(same_window) < 2:
-            return {'error': 'no-workspace', 'candidates': []}
+            return {'error': 'no-workspace'}
         index = next(i for i, w in enumerate(same_window) if w['id'] == here_ws['id'])
         workspace = same_window[(index + step) % len(same_window)]
-        return {'workspace': workspace, 'terminal': None, 'label': workspace['title']}
+        return dict(candidate(workspace, None), tier='sure', workspace=workspace, terminal=None,
+                    label=workspace['title'])
     scored = []
-    for workspace in workspaces:
-        scored.append((_score(target, workspace['title']), workspace, None))
-        for terminal in workspace['terminals']:
-            alone = len(workspace['terminals']) == 1
-            scored.append((_score(target, terminal['title']), workspace, None if alone else terminal))
-    best = max([s[0] for s in scored] or [0])
-    if not best:
+    for workspace, terminal in _units(view):
+        title = max(_score(target, workspace['title']) if terminal is None else 0,
+                    _score(target, _title_of(workspace, terminal)))
+        work = _coverage(target, _title_of(workspace, terminal), _work_of(workspace, terminal),
+                         _about_of(workspace, terminal), workspace['title'])
+        scored.append((title, work, workspace, terminal))
+    best_title = max([s[0] for s in scored] or [0])
+    if best_title >= 2:
+        top = [s for s in scored if s[0] == best_title]
+        whole = [s for s in top if s[3] is None]
+        if len(top) > 1 and len(whole) == 1 and all(s[2]['id'] == whole[0][2]['id'] for s in top):
+            top = whole                                  # a workspace and panes inside it: the workspace
+        if len(top) == 1:
+            _, _, workspace, terminal = top[0]
+            return dict(candidate(workspace, terminal), tier='sure', workspace=workspace, terminal=terminal,
+                        candidates=[candidate(workspace, terminal)])
+        return {'tier': 'unsure', 'candidates': [candidate(s[2], s[3]) for s in top][:6]}
+    if not explicit and not best_title:
+        return None                                      # not said to be a session, and no title holds its words
+    held = [s for s in scored if s[1] > 0]               # the words it holds, titles and work alike
+    whole = {s[2]['id']: s[1] for s in held if s[3] is None}
+    held = [s for s in held if (s[3] is not None and s[1] > whole.get(s[2]['id'], 0)) or   # a pane: more than its
+            (s[3] is None and not any(o[2]['id'] == s[2]['id'] and o[3] is not None and o[1] > s[1] for o in held))]
+    ranked = sorted(held, key=lambda s: -s[1])           # workspace says; the workspace: when no pane of it says more
+    if not ranked:
         return None
-    places = {}
-    for score, workspace, terminal in scored:
-        if score == best:
-            places[(workspace['id'], terminal['id'] if terminal else None)] = (workspace, terminal)
-    whole = [key for key in places if key[1] is None]
-    if len(places) > 1 and len(whole) == 1 and all(key[0] == whole[0][0] for key in places):
-        places = {whole[0]: places[whole[0]]}          # a workspace and panes inside it: the workspace
-    if len(places) > 1:
-        return {'error': 'ambiguous', 'candidates': [label(w, t) for w, t in places.values()]}
-    workspace, terminal = next(iter(places.values()))
-    return {'workspace': workspace, 'terminal': terminal, 'label': label(workspace, terminal)}
+    first = ranked[0][1]
+    second = ranked[1][1] if len(ranked) > 1 else 0
+    if first >= 0.5 and first - second >= 0.25:
+        _, _, workspace, terminal = ranked[0]
+        return dict(candidate(workspace, terminal), tier='likely', workspace=workspace, terminal=terminal,
+                    candidates=[candidate(s[2], s[3]) for s in ranked[:3]])
+    return {'tier': 'unsure', 'candidates': [candidate(s[2], s[3]) for s in ranked[:4]]}
 
 
 def label(workspace, terminal=None):
@@ -235,25 +331,193 @@ def spoken(text):
     return ' '.join(re.sub(r'\s*[·|/]+\s*', ', ', str(text or '')).split())
 
 
-def go(target, environ=None, run=None, korean=True):
-    """Move to the place named. {'moved': bool, 'said': screen words, 'speak': words to say aloud or None,
-    'place': label} or None when there is no cmux or nothing is named so (the prompt goes on)."""
+def _session_work(store, session, host):
+    """(what the session works on, in one line; the words to look for it by). From its Orbit task: the latest request
+    it was given in that session (a question to it is not its work), with the task's goal and its last requests to
+    search; without a task, the user's last request in its transcript (restore.py)."""
+    from . import restore
+    from .attach import NO_TASK
+    row = store.session_task(session)
+    if row and row['task_id'] and row['task_id'] != NO_TASK:
+        try:
+            task = store.get(row['task_id'])
+        except ValueError:
+            task = None
+        if task:
+            data = task.get('data') or {}
+            data = json.loads(data) if isinstance(data, str) else data
+            prompts = [p for p in data.get('prompts') or [] if isinstance(p, dict)
+                       and p.get('session') in (None, session)]
+            work = [p.get('text') for p in prompts if p.get('kind') != 'question'
+                    and len(restore._plain(p.get('text'), 200)) >= 8]
+            goal = data.get('goal') or task.get('prompt')
+            shown = restore._plain(work[-1] if work else goal, 60)
+            about = ' '.join(restore._plain(t, 200) for t in [goal] + [p.get('text') for p in prompts[-6:]] if t)
+            if shown:
+                return shown, about
+    path = restore.transcript(store, session, host)
+    last = restore._plain(restore.last_request(path, host), 60) if path else ''
+    return last, last
+
+
+def describe(store, view):
+    """Each pane's work: what the newest session in it works on (_session_work)."""
+    if store is None or not view:
+        return view
+    for workspace in view['workspaces']:
+        for terminal in workspace['terminals']:
+            terminal.setdefault('work', '')
+            terminal.setdefault('about', '')
+            try:
+                row = store.db.execute('SELECT session, host FROM terminals WHERE lower(target)=lower(?) '
+                                       'ORDER BY at DESC LIMIT 1', (terminal['id'],)).fetchone()
+                if row:
+                    terminal['work'], terminal['about'] = _session_work(store, row[0], row[1])
+            except Exception:  # noqa: BLE001 - a pane without its work is still a pane
+                continue
+    return view
+
+
+PENDING = 'go_pending:'
+PENDING_SECONDS = 180
+YES = re.compile(r'^(?:응|어|네|넵|예|맞아|맞아요|맞습니다|맞네|그래|그래요|좋아|ㅇㅇ|yes|yep|yeah|right|correct)'
+                 r'(?:\s*(?:맞아|맞아요|여기|여기야|요))*$', re.I)
+NO = re.compile(r'^(?:아니|아니야|아니요|아뇨|아닌데|틀려|틀렸어|no|nope|wrong)(?:\s*(?:야|요|에요))?', re.I)
+CANCEL = re.compile(r'^(?:취소|됐어|그만|안\s*가도\s*돼|cancel|never\s*mind)', re.I)
+ORDINAL = {'첫': 1, '한': 1, '하나': 1, '두': 2, '둘': 2, '세': 3, '셋': 3, '네': 4, '넷': 4, '다섯': 5, '여섯': 6}
+PICK = re.compile(r'^(?:(?P<digits>\d{1,2})\s*(?:번째|번|째)?|(?P<word>첫|한|두|세|네|다섯|여섯)\s*(?:번째|번|째)'
+                  r'|(?P<bare>하나|둘|셋|넷|다섯|여섯))(?:\s*(?:거|것|세션))?(?:\s*(?:으로|로))?'
+                  r'(?:\s*(?:가|가\s*줘|옮겨|옮겨\s*줘|이동|해|줘|요))*$')
+
+
+def remember(store, surface, state):
+    if store is not None and surface:
+        store.preference(PENDING + surface.upper(), json.dumps(dict(state, at=time.time()), ensure_ascii=False))
+
+
+def pending(store, surface, now=None):
+    """The question waiting for its answer in this pane, or None (none, or older than three minutes)."""
+    if store is None or not surface:
+        return None
+    raw = store.preference(PENDING + surface.upper())
+    if not raw:
+        return None
+    try:
+        state = json.loads(raw)
+    except ValueError:
+        return None
+    return state if (now or time.time()) - float(state.get('at') or 0) <= PENDING_SECONDS else None
+
+
+def forget(store, surface):
+    if store is not None and surface:
+        store.preference(PENDING + surface.upper(), '')
+
+
+def _find(view, chosen):
+    """(workspace, terminal) in a fresh view for a remembered candidate, or (None, None) when it is gone."""
+    for workspace in view['workspaces']:
+        if workspace['id'] == chosen.get('workspace'):
+            if not chosen.get('terminal'):
+                return workspace, None
+            for terminal in workspace['terminals']:
+                if terminal['id'] == chosen['terminal']:
+                    return workspace, terminal
+    return None, None
+
+
+def _work_words(chosen, korean=True):
+    work = _short(chosen.get('work'), 50)
+    if not work:
+        return ''
+    return (" — '%s'" % work) if korean else (" — '%s'" % work)
+
+
+def _short(text, limit):
+    text = ' '.join(str(text or '').split())
+    return text if len(text) <= limit else text[:limit - 1] + '…'
+
+
+def _menu(candidates, korean=True):
+    rows = []
+    for number, chosen in enumerate(candidates, 1):
+        rows.append(('%d번 %s%s' % (number, chosen['label'], _work_words(chosen))) if korean else
+                    ('%d) %s%s' % (number, chosen['label'], _work_words(chosen, False))))
+    return ', '.join(rows)
+
+
+def _ask_which(store, origin, candidates, korean, lead):
+    remember(store, origin, {'kind': 'choose', 'candidates': candidates})
+    menu = _menu(candidates, korean)
+    if korean:
+        said = '%s %s 중 어느 세션인가요? 번호나 이름으로 말해 주세요. 아직 옮기지 않았습니다.' % (lead, menu)
+        speak = '%s %s. 어느 세션인가요?' % (lead, spoken(menu))
+    else:
+        said = '%s %s. Which session? Say its number or name; nothing moved yet.' % (lead, menu)
+        speak = '%s %s. Which session?' % (lead, spoken(menu))
+    return {'moved': False, 'said': said, 'speak': speak, 'place': None, 'candidates': candidates, 'asked': 'choose'}
+
+
+def _arrive(store, view, chosen, environ, run, korean, origin=None, rest=None, confirm=False):
+    """Move to a candidate; when confirm, ask in the pane it lands in whether it is the one."""
+    workspace, terminal = _find(view, chosen)
+    if not workspace:
+        return {'moved': False, 'said': ("'%s'이(가) 지금 cmux에 없습니다." % chosen['label']) if korean else
+                ("'%s' is not in cmux any more." % chosen['label']), 'speak': None, 'place': None}
+    name = chosen['label']
+    active = (view.get('active') or {}).get('surface')
+    here_ws, _ = place(view, active)
+    if (terminal and active and terminal['id'].upper() == active.upper()) or \
+            (not terminal and here_ws and here_ws['id'] == workspace['id']):
+        return {'moved': False, 'said': ("이미 '%s'에 있습니다." % name) if korean else ("Already at '%s'." % name),
+                'speak': ('이미 %s에 있어요.' % spoken(name)) if korean else ('Already at %s.' % spoken(name)),
+                'place': name, 'here': True}
+    ok, why = move(view, {'workspace': workspace, 'terminal': terminal}, environ, run)
+    if not ok:
+        return {'moved': False, 'said': ("'%s'%s 옮기지 못했습니다 (%s)." % (name, _ro(name), why)) if korean else
+                ("Could not move to '%s' (%s)." % (name, why)), 'speak': None, 'place': name}
+    if not confirm:
+        return {'moved': True, 'place': name,
+                'said': ("'%s'%s 옮겼습니다. 이어서 말하거나 치면 그 세션에 들어갑니다. 이 말은 모델에 보내지 "
+                         "않았습니다." % (name, _ro(name))) if korean else
+                ("Moved to '%s'. What you say or type next goes to that session; this line was not sent to the "
+                 "model." % name),
+                'speak': ('%s%s 옮겼어요.' % (spoken(name), _ro(name))) if korean else ('Moved to %s.' % spoken(name))}
+    if terminal:
+        landed = terminal['id']
+    else:                                                 # the workspace as it is: the pane it keeps the keyboard in
+        focused = [t for t in workspace['terminals'] if t.get('focused')] or workspace['terminals'][:1]
+        landed = focused[0]['id'] if focused else None
+    remember(store, landed, {'kind': 'confirm', 'chosen': chosen, 'rest': rest or [], 'origin': origin})
+    work = _short(chosen.get('work'), 50) or name
+    if korean:
+        question = "여기는 '%s' 작업을 하는 세션이에요. 맞나요?" % work
+        said = ("'%s'%s 옮겼습니다. %s 맞으면 '맞아', 아니면 '아니야'라고 말해 주세요." % (name, _ro(name), question))
+        speak = '%s%s 옮겼어요. %s' % (spoken(name), _ro(name), spoken(question))
+    else:
+        question = "This is the session working on '%s'. Is it the one?" % work
+        said = "Moved to '%s'. %s Say yes, or no." % (name, question)
+        speak = 'Moved to %s. %s' % (spoken(name), spoken(question))
+    return {'moved': True, 'place': name, 'said': said, 'speak': speak, 'asked': 'confirm'}
+
+
+def go(store, target, environ=None, run=None, korean=True, explicit=False, origin=None):
+    """Move to the place named, ask which one, or ask to confirm. {'moved', 'said': screen words, 'speak': words to
+    say aloud or None, 'place', 'asked': 'choose' | 'confirm' | None} or None when there is no cmux or nothing is
+    named so (the prompt goes on)."""
     env = os.environ if environ is None else environ
-    view = layout(env, run)
+    view = describe(store, layout(env, run))
     if not view or not view['workspaces']:
         return None
-    found = resolve(view, target)
-    if not found:
-        return None
+    origin = origin or (view.get('caller') or view.get('active') or {}).get('surface')
+    found = resolve(view, target, explicit)
+    if found is None:
+        if not explicit:
+            return None
+        everything = [candidate(w, t) for w, t in _units(view) if t is None or len(w['terminals']) > 1][:6]
+        return _ask_which(store, origin, everything, korean, ("'%s' 세션을 찾지 못했어요. 지금 열린 곳은" % target)
+                          if korean else ("No session is named '%s'. Open now:" % target))
     error = found.get('error')
-    if error == 'ambiguous':
-        names = ' · '.join("'%s'" % c for c in found['candidates'][:6])
-        return {'moved': False, 'said': ("'%s'에 맞는 곳이 여럿입니다: %s. 이름을 조금 더 말해 주세요. 아무 데도 옮기지 "
-                                         "않았습니다." % (target, names)) if korean else
-                ("Several places match '%s': %s. Say a little more of the name; nothing moved." % (target, names)),
-                'speak': ('%s에 맞는 곳이 여럿이에요. 이름을 조금 더 말해 주세요.' % spoken(target)) if korean else
-                ('Several places match %s. Say a little more of the name.' % spoken(target)), 'place': None,
-                'candidates': found['candidates']}
     if error:
         why = {'range': ('%d번 작업 공간은 없습니다. 지금 %d개입니다.' % (found.get('number', 0), found.get('count', 0)),
                          'There is no workspace %d; there are %d.' % (found.get('number', 0), found.get('count', 0))),
@@ -261,36 +525,93 @@ def go(target, environ=None, run=None, korean=True):
                'no-workspace': ('옮겨 갈 다른 작업 공간이 없습니다.', 'There is no other workspace.')}[error]
         return {'moved': False, 'said': why[0] if korean else why[1], 'speak': why[0] if korean else why[1],
                 'place': None}
-    place_ = found
-    active = (view.get('active') or {}).get('surface')
-    target_surface = place_['terminal']['id'] if place_.get('terminal') else None
-    here_ws, _ = place(view, active)
-    name = place_['label']
-    if (target_surface and active and target_surface.upper() == active.upper()) or \
-            (not target_surface and here_ws and here_ws['id'] == place_['workspace']['id']):
-        return {'moved': False, 'said': ("이미 '%s'에 있습니다." % name) if korean else ("Already at '%s'." % name),
-                'speak': ('이미 %s에 있어요.' % spoken(name)) if korean else ('Already at %s.' % spoken(name)),
-                'place': name, 'here': True}
-    ok, why = move(view, place_, env, run)
-    if not ok:
-        return {'moved': False, 'said': ("'%s'%s 옮기지 못했습니다 (%s)." % (name, _ro(name), why)) if korean else
-                ("Could not move to '%s' (%s)." % (name, why)), 'speak': None, 'place': name}
-    return {'moved': True, 'place': name,
-            'said': ("'%s'%s 옮겼습니다. 이어서 말하거나 치면 그 세션에 들어갑니다. 이 말은 모델에 보내지 않았습니다."
-                     % (name, _ro(name))) if korean else
-            ("Moved to '%s'. What you say or type next goes to that session; this line was not sent to the model."
-             % name),
-            'speak': ('%s%s 옮겼어요.' % (spoken(name), _ro(name))) if korean else ('Moved to %s.' % spoken(name))}
+    if found['tier'] == 'unsure':
+        return _ask_which(store, origin, found['candidates'], korean,
+                          ("'%s'에 맞는 곳이 여럿이에요." % target) if korean else ("Several places match '%s':" % target))
+    chosen = candidate(found['workspace'], found['terminal'])
+    chosen['label'] = found.get('label') or chosen['label']
+    rest = [c for c in found.get('candidates') or [] if (c['workspace'], c['terminal']) !=
+            (chosen['workspace'], chosen['terminal'])]
+    return _arrive(store, view, chosen, env, run, korean, origin, rest, confirm=found['tier'] == 'likely')
+
+
+def answer(store, state, text, surface, environ=None, run=None, korean=True):
+    """The answer to a question Orbit asked in this pane: a result like go()'s, or None to let the prompt on."""
+    words = ' '.join(str(text or '').split()).strip().rstrip('.!?。')
+    forget(store, surface)                                # one answer per question; asking again remembers again
+    if not words or len(words) > MAX_PROMPT:
+        return None
+    if CANCEL.match(words):
+        return {'moved': False, 'said': '알겠어요. 더 옮기지 않습니다.' if korean else 'All right; nothing more moves.',
+                'speak': '알겠어요.' if korean else 'All right.', 'place': None}
+    env = os.environ if environ is None else environ
+    if state.get('kind') == 'confirm':
+        if YES.match(words):
+            return {'moved': False, 'said': '좋아요. 여기서 이어서 말하면 됩니다.' if korean else 'Good; go on here.',
+                    'speak': '좋아요.' if korean else 'Good.', 'place': state['chosen']['label'], 'here': True}
+        found = NO.match(words)
+        if not found:
+            return None                                   # work for this session
+        again = asked(words[found.end():].strip(' ,'))
+        if again:
+            return go(store, again['target'], env, run, korean, again['explicit'], state.get('origin'))
+        view = describe(store, layout(env, run))
+        if not view:
+            return None
+        rest = state.get('rest') or []
+        if rest:
+            return _arrive(store, view, rest[0], env, run, korean, state.get('origin'), rest[1:], confirm=True)
+        back = place(view, state.get('origin'))
+        if back[0]:
+            move(view, {'workspace': back[0], 'terminal': back[1]}, env, run)
+        everything = [candidate(w, t) for w, t in _units(view) if t is None or len(w['terminals']) > 1][:6]
+        return _ask_which(store, state.get('origin'), everything, korean,
+                          '다른 후보가 없어서 원래 칸으로 돌아왔어요. 지금 열린 곳은' if korean else
+                          'No other match; back where you were. Open now:')
+    if state.get('kind') == 'choose':
+        candidates = state.get('candidates') or []
+        picked = PICK.match(words)
+        if picked:
+            number = int(picked.group('digits')) if picked.group('digits') else \
+                ORDINAL.get(picked.group('word') or picked.group('bare'), 0)
+            if 1 <= number <= len(candidates):
+                view = describe(store, layout(env, run))
+                return _arrive(store, view, candidates[number - 1], env, run, korean) if view else None
+            remember(store, surface, state)
+            return {'moved': False, 'said': ('%d번은 없어요. 1번부터 %d번 중에 말해 주세요.' % (number, len(candidates)))
+                    if korean else ('There is no %d; say 1 to %d.' % (number, len(candidates))),
+                    'speak': ('%d번은 없어요.' % number) if korean else ('There is no %d.' % number), 'place': None}
+        again = asked(words)
+        name = again['target'] if again else words
+        scored = sorted(((_score(name, c['label']) + _coverage(name, c['label'], c.get('work')), c)
+                         for c in candidates), key=lambda s: -s[0])
+        if scored and scored[0][0] >= 0.5 and (len(scored) < 2 or scored[0][0] - scored[1][0] >= 0.25):
+            view = describe(store, layout(env, run))
+            return _arrive(store, view, scored[0][1], env, run, korean) if view else None
+        if again:
+            return go(store, again['target'], env, run, korean, again['explicit'], surface)
+        if YES.match(words) or NO.match(words):
+            return _ask_which(store, surface, candidates, korean, '번호나 이름으로 골라 주세요.' if korean else
+                              'Pick one by its number or name:')
+    return None
 
 
 def on_prompt(store, payload, host, environ=None, run=None, speak=None):
-    """The prompt hook's part: a block reply when the prompt only asks to move and a place is named so, else None."""
+    """The prompt hook's part: the answer to a question Orbit asked in this pane, or a move asked for; a block reply
+    with what happened, or None to let the prompt on."""
+    env = os.environ if environ is None else environ
     text = str(payload.get('prompt') or '')
-    target = asked(text)
-    if not target:
-        return None
     korean = bool(HANGUL.search(text))
-    result = go(target, environ, run, korean)
+    surface = env.get('CMUX_SURFACE_ID') or env.get('CMUX_PANEL_ID')
+    result = None
+    state = pending(store, surface)
+    if state:
+        result = answer(store, state, text, surface, env, run, korean)
+    if result is None:
+        want = asked(text)
+        if not want:
+            return None
+        result = go(store, want['target'], env, run, korean, want['explicit'], surface)
     if not result:
         return None
     if result.get('speak') and speak:
@@ -298,15 +619,15 @@ def on_prompt(store, payload, host, environ=None, run=None, speak=None):
     return {'decision': 'block', 'reason': 'Orbit: ' + result['said']}
 
 
-def listing(environ=None, run=None):
-    """What can be named: each workspace with its number and its panes, the keyboard's place marked."""
-    view = layout(environ, run)
+def listing(environ=None, run=None, store=None):
+    """What can be named: each workspace with its number and its panes (and their work), the keyboard's place marked."""
+    view = describe(store, layout(environ, run))
     if not view:
         return None
     active = (view.get('active') or {}).get('surface')
     rows = []
     for workspace in view['workspaces']:
         rows.append({'number': workspace['number'], 'workspace': workspace['title'],
-                     'panes': [t['title'] for t in workspace['terminals']],
+                     'panes': [{'title': t['title'], 'work': t.get('work') or ''} for t in workspace['terminals']],
                      'here': any(active and t['id'].upper() == active.upper() for t in workspace['terminals'])})
     return rows

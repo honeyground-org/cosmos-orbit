@@ -155,12 +155,14 @@ for said, want in (('루미 위젯으로 옮겨 줘', '루미 위젯'), ('브레
                    ('Go to the next pane', None)):
     if want is None:
         continue
-    check('① move read: %r → %r' % (said, want), go.asked(said) == want, go.asked(said))
+    check('① move read: %r → %r' % (said, want), (go.asked(said) or {}).get('target') == want, go.asked(said))
 for said in ('테스트 돌려줘', '세션 목록 보여줘', '루미 위젯 세션 상태가 어때?',
              '이 함수의 구현을 다른 모듈로 옮겨 주고 테스트까지 다 돌려서 결과를 알려줘'):
     check('① control: not a move: %r' % said, go.asked(said) is None, go.asked(said))
-check('① "이 함수를 utils로 옮겨 줘" is read as a move of "이 함수를 utils" (the name decides, ②③)',
-      go.asked('이 함수를 utils로 옮겨 줘') == '이 함수를 utils')
+check('① "이 함수를 utils로 옮겨 줘" is read as a move of "이 함수를 utils", not said to be a session (the name decides)',
+      go.asked('이 함수를 utils로 옮겨 줘') == {'target': '이 함수를 utils', 'explicit': False})
+check('① "…하던 세션으로" says it asks for a session', go.asked('디스크 정리하던 세션으로 가 줘')
+      == {'target': '디스크 정리하던', 'explicit': True}, go.asked('디스크 정리하던 세션으로 가 줘'))
 
 # ② the place named
 set_tree('D1')
@@ -175,6 +177,8 @@ def where_to(target, me='D1'):
     found = go.resolve(go.layout(cmux_env(me)), target)
     if not found or found.get('error'):
         return found and found.get('error')
+    if found.get('tier') == 'unsure':
+        return 'ambiguous'
     return (found['workspace']['id'], found['terminal']['id'] if found.get('terminal') else None)
 
 
@@ -219,7 +223,8 @@ reset_logs()
 said_aloud.clear()
 reply = go.on_prompt(store, {'prompt': '루미로 가', 'session_id': 's1'}, 'claude', cmux_env('D1'), speak=said_aloud.append)
 check('③ control: several alike → named back, nothing moved', reply and '여럿' in reply['reason']
-      and "'루미 위젯'" in reply['reason'] and moves() == [] and said_aloud and '여럿' in said_aloud[0], (reply, moves()))
+      and '1번 루미 위젯' in reply['reason'] and moves() == [] and said_aloud and '여럿' in said_aloud[0], (reply, moves()))
+go.forget(store, 'D1')
 reset_logs()
 reply = go.on_prompt(store, {'prompt': '브레인으로 가', 'session_id': 's1'}, 'claude', cmux_env('D1'))
 check('③ control: already there → said, nothing moved', reply and '이미' in reply['reason'] and moves() == [],
@@ -385,6 +390,111 @@ check('⑩ the fake engine got --stdin (an espeak-like engine)',
       voice.command(str(ENGINE), None) == [str(ENGINE), '--stdin'])
 check('⑩ say gets -v with the full name', voice.command('/usr/bin/say', 'Eddy (한국어(한국))')
       == ['/usr/bin/say', '-v', 'Eddy (한국어(한국))'])
+
+# ⑪ named by its work: asked back when unsure, moved and confirmed when likely
+WORKS = {'A1': '인스타 릴스 컨텐츠 발행 자동화', 'A2': 'AEO 프롬프트 점수 개선', 'B1': '위젯 디자인 시안 정리',
+         'C1': '위젯 백엔드 API 개발', 'D1': '음성 기능 개발', 'D2': '디스크 정리'}
+for number, (surface_id, work) in enumerate(WORKS.items()):
+    session = 'work-%s' % surface_id
+    path = WORK / ('%s.jsonl' % session)
+    path.write_text(json.dumps({'type': 'summary'}) + '\n' + json.dumps({'type': 'user', 'message': {'content': work}})
+                    + '\n')
+    store.preference('transcript:' + session, str(path))
+    store.db.execute('INSERT OR REPLACE INTO terminals VALUES(?,?,?,?,?,?,?,?)',
+                     (session, 'claude', 'cmux', str(FAKE_CMUX), surface_id, surface_id, 'open',
+                      '2026-12-03T00:%02d:00+00:00' % number))
+store.db.commit()
+view = go.describe(store, go.layout(cmux_env('D1')))
+check("⑪ each pane's work is read (its last request; an Orbit task's goal comes first)",
+      [t_['work'] for w in view['workspaces'] for t_ in w['terminals']] == list(WORKS.values()), view)
+
+
+def say(prompt, me='D1'):
+    said_aloud.clear()
+    return go.on_prompt(store, {'prompt': prompt, 'session_id': 'x-' + me}, 'claude', cmux_env(me),
+                        speak=said_aloud.append)
+
+
+reset_logs()
+reply = say('디스크 정리하던 세션으로 가 줘')
+check('⑪ likely (by its work only): moved to that pane', moves() == [['focus-panel', '--panel', 'D2', '--workspace',
+                                                                     'WD']] or ['focus-panel', '--panel', 'D2',
+                                                                                 '--workspace', 'WD'] in moves(),
+      moves())
+check("⑪ … and asked: \"여기는 '디스크 정리' 작업을 하는 세션이에요. 맞나요?\" (on screen and aloud)",
+      reply and "여기는 '디스크 정리' 작업을 하는 세션이에요. 맞나요?" in reply['reason']
+      and said_aloud and '맞나요' in said_aloud[0], (reply, said_aloud))
+check('⑪ the question waits in the pane it landed in', (go.pending(store, 'D2') or {}).get('kind') == 'confirm'
+      and go.pending(store, 'D1') is None)
+reply = say('맞아', me='D2')
+check('⑪ "맞아" there keeps it, and is not sent to the model', reply and '좋아요' in reply['reason']
+      and go.pending(store, 'D2') is None, reply)
+check('⑪ control: the next prompt there is work for that session', say('테스트 돌려줘', me='D2') is None)
+
+reset_logs()
+reply = say('위젯 백엔드 하던 세션으로 가')
+check('⑪ likely: the best of two by its work (위젯 백엔드 → 루미 위젯 · 개발 세션)', ['select-workspace', '--workspace', 'WC']
+      in moves() and "'위젯 백엔드 API 개발'" in reply['reason'], (moves(), reply))
+reset_logs()
+reply = say('아니야', me='C1')
+check('⑪ "아니야" moves on to the next likely place and asks again', ['select-workspace', '--workspace', 'WB'] in moves()
+      and "'위젯 디자인 시안 정리'" in reply['reason'] and (go.pending(store, 'B1') or {}).get('kind') == 'confirm',
+      (moves(), reply))
+reset_logs()
+reply = say('아니', me='B1')
+check('⑪ none left: back where you were (브레인, D1) and asked which, numbered with their work',
+      ['focus-panel', '--panel', 'D1', '--workspace', 'WD'] in moves() and '1번' in reply['reason']
+      and '어느 세션인가요' in reply['reason'] and (go.pending(store, 'D1') or {}).get('kind') == 'choose',
+      (moves(), reply))
+go.forget(store, 'D1')
+
+reset_logs()
+reply = say('위젯 세션으로 가')
+check('⑪ unsure (two titles alike): nothing moves, the places are read out numbered with their work',
+      moves() == [] and "1번 루미 위젯 — '위젯 디자인 시안 정리'" in reply['reason']
+      and '2번 루미 위젯 · 개발 세션' in reply['reason'] and said_aloud and '어느 세션' in said_aloud[0], (moves(), reply))
+reply = say('9번')
+check('⑪ control: a number not in the list is said, the question stays', reply and '9번은 없어요' in reply['reason']
+      and (go.pending(store, 'D1') or {}).get('kind') == 'choose' and moves() == [], reply)
+reply = say('2번으로 가 줘')
+check('⑪ "2번" answers it: moved there', ['select-workspace', '--workspace', 'WC'] in moves()
+      and '옮겼습니다' in reply['reason'] and go.pending(store, 'D1') is None, (moves(), reply))
+reset_logs()
+say('위젯 세션으로 가')
+reply = say('디자인 하던 거')
+check('⑪ a name answers it too (디자인 → 루미 위젯)', ['select-workspace', '--workspace', 'WB'] in moves(), (moves(), reply))
+reset_logs()
+say('위젯 세션으로 가')
+check('⑪ control: anything else after the question goes on to the session, and the question is dropped',
+      say('이 파일 읽어 줘') is None and go.pending(store, 'D1') is None and moves() == [])
+
+reset_logs()
+reply = say('결제 세션으로 가')
+check('⑪ a session asked for that nothing names: asked back with what is open, nothing moved',
+      reply and "'결제' 세션을 찾지 못했어요" in reply['reason'] and '1번' in reply['reason'] and moves() == [], reply)
+go.forget(store, 'D1')
+check('⑪ control: without the word 세션, a name no title holds goes on to the model ("결제로 가 줘")',
+      say('결제로 가 줘') is None and moves() == [])
+reset_logs()
+reply = say('디스크 정리로 가 줘')
+check('⑪ a title holds one of its words (작업 정리), but the pane whose work holds both is chosen (디스크 정리)',
+      ['focus-panel', '--panel', 'D2', '--workspace', 'WD'] in moves() and '맞나요' in reply['reason'], (moves(), reply))
+go.forget(store, 'D2')
+go.remember(store, 'D1', {'kind': 'choose', 'candidates': []})
+check('⑪ a question waits three minutes, no longer', go.pending(store, 'D1') is not None
+      and go.pending(store, 'D1', now=time.time() + 181) is None)
+go.forget(store, 'D1')
+
+# the same through the real prompt hook, from pane to pane
+reset_logs()
+done = hook('prompt', {'session_id': 'h-1', 'cwd': str(WORK), 'prompt': '디스크 정리하던 세션으로 가 줘'},
+            cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli'))
+first = json.loads(done.stdout or '{}')
+done = hook('prompt', {'session_id': 'h-2', 'cwd': str(WORK), 'prompt': '맞아'}, cmux_env('D2', CLAUDE_CODE_ENTRYPOINT='cli'))
+second = json.loads(done.stdout or '{}')
+check('⑪ real hooks: asked in one pane, confirmed in the pane it moved to', '맞나요' in first.get('reason', '')
+      and ['focus-panel', '--panel', 'D2', '--workspace', 'WD'] in moves() and second.get('decision') == 'block'
+      and '좋아요' in second.get('reason', ''), (first, second, moves()))
 
 store.close()
 fresh.close()

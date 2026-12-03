@@ -897,17 +897,18 @@ def main(argv=None):
             from . import go, voice
             name = ' '.join(args.name).strip()
             if not name:
-                rows = go.listing()
+                rows = go.listing(store=store)
                 if rows is None:
                     raise ValueError('Not in cmux: there is nothing to move between')
                 result = {'workspaces': rows}
             else:
-                result = go.go(name, korean=bool(go.HANGUL.search(name)))
+                want = go.asked(name + '로 가') or {'target': name, 'explicit': True}
+                result = go.go(store, want['target'], korean=bool(go.HANGUL.search(name)), explicit=True)
                 if result is None:
                     raise ValueError("Nothing in cmux is named '%s' (cosmos-orbit go lists what is)" % name)
                 if result.get('speak'):
                     voice.announce(store, result['speak'])
-                if not result.get('moved') and not result.get('here'):
+                if not result.get('moved') and not result.get('here') and not result.get('asked'):
                     print(json.dumps(result, ensure_ascii=False, indent=2))
                     return 1
         elif args.command == 'voice':
