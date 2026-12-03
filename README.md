@@ -1141,10 +1141,29 @@ are never read. Every other session says one line, with the name to say to go th
 "루미 위젯 세션이 답을 기다려요. …", "Aeris 통합의 AEO 프롬프트 최적화 세션이 …" when its workspace has several panes,
 "옆 칸의 … 세션이 …" for the other pane of the workspace you are in. A session stopped by an error says so wherever you
 are looking ("루미 위젯 세션이 오류로 멈췄어요"). One voice at a time; new input in a session stops what it was reading;
-`cosmos-orbit voice stop` stops everything. `cosmos-orbit voice off --global` keeps Orbit quiet while `/voice` is on
-(`ORBIT_VOICE=off` for one terminal), `voice on --global` speaks without `/voice` (Codex alone), `voice reset
---global` follows `/voice` again, and `voice status` shows which one decides (`mode_source`). Korean uses a Korean
-voice (Yuna first). A `claude -p` or `codex exec` run says nothing, and nothing is said from a turn Orbit sends back.
+`cosmos-orbit voice stop` stops everything. Korean uses a Korean voice (Yuna first). A `claude -p` or `codex exec`
+run says nothing, and nothing is said from a turn Orbit sends back.
+
+Hearing and speaking are separate. The switch decides only what you hear, and it is read at each event; what you say
+is written by Claude Code's `/voice` under its own setting, which Orbit never changes. With nothing set the switch is
+`auto`: events are heard while `/voice` is on. `cosmos-orbit voice off --global` keeps Orbit quiet while `/voice` is
+on (`ORBIT_VOICE=off` for one terminal), `voice on --global` speaks without `/voice` (Codex alone), `voice auto
+--global` follows `/voice` again (`voice reset` removes a scope's own setting), and `voice status` shows the setting
+and what decides now (`setting`, `mode`, `mode_source`). A prompt that only says so, typed or dictated, sets it for
+every session and is answered aloud instead of reaching the model: "올빗 음성 꺼 줘", "올빗 음성 켜", "음성 자동으로";
+"음성 파일 꺼내 줘", or a longer request that mentions it, goes on to the model.
+
+Orbit reads with macOS `say` (espeak-ng or espeak elsewhere) until you install another engine; nothing more comes with
+the install. `cosmos-orbit voice engines` lists them (kind, installed, size, whether it sends anything out); `voice
+install NAME` builds an environment of its own under `<home>/voice/engines/NAME` (never Orbit's or the system's),
+fetches the model, checks it with one Korean line and selects it; `voice use NAME` picks another (`voice use say` goes
+back) and `voice remove NAME` deletes one. Listed: `supertonic` (Supertonic 3, an on-device voice that reads Korean),
+`whisper` (listening: Whisper large-v3-turbo through mlx-whisper, Apple Silicon) and `edge` (Microsoft's voices: each
+line is sent to Microsoft, so it is installed and selected only with `--allow-remote`). Another model or service is one
+entry under `settings.json` → `voice` → `engines`: its kind, what it installs, its model and the command that speaks
+or writes. A chosen engine that is missing or fails is read by `say`, never silence. The measurements behind the list
+are in `harness/voice_engines.py`; checked by `tests/verify_voice_engines.py` (fake engines, player and say through the
+real hooks; `ORBIT_VOICE_REAL_HOME` adds the real supertonic → whisper round trip).
 
 A short prompt that only asks to move, typed or dictated (Claude Code's `/voice`, the Mac's dictation), moves the
 screen and the keyboard in cmux instead of reaching the model: "루미 위젯으로 옮겨 줘" (a workspace by its sidebar

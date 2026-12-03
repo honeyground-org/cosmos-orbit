@@ -5,8 +5,11 @@ The user, 2026-12-03: "응답을 TTS로 해서 말로 들을 수 있도록 하�
 되어 있느냐가 중요한거 같아. 따라서 /voice 모드를 해 놓는다고 하면 바로 올빗의 음성 모드가 온이 되어 음성으로 듣게 될 수 있으면
 될거 같아." Nothing to turn on in Orbit: it speaks while Claude Code's /voice is on, read when each event happens
 (claude_voice), so turning /voice on or off is heard from the next event in every session; /voice off, or never
-turned on, says nothing. "cosmos-orbit voice on|off" (a session, ORBIT_VOICE, --global) overrides it, "voice reset"
-follows /voice again. At the end of a turn (the Stop hook, when Orbit lets the turn end):
+turned on, says nothing. That is the switch "auto", built in: "cosmos-orbit voice on|off" (a session, ORBIT_VOICE,
+--global) overrides it, "voice auto" follows /voice again ("voice reset" removes a scope's own setting), and a prompt
+that only says so ("올빗 음성 꺼/켜/자동") sets it for every session. The switch decides only what you hear, at each
+event (the user: "음성을 말하는 것과 듣는 것은 다르잖아"): what you say is written by /voice under its own setting, which
+Orbit never changes. At the end of a turn (the Stop hook, when Orbit lets the turn end):
   - the session you are looking at (in cmux: the pane the keyboard is in; outside cmux, always) says it is done and
     its conclusion, or, when the answer ends with a question to you, the question (headline); code, tables, links
     and paths are never read;

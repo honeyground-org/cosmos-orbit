@@ -138,7 +138,7 @@ def main(argv=None):
                            '~/.zshrc or ~/.bashrc (the old file is kept beside it)')
     shell_cmd.add_argument('--uninstall', action='store_true', help='Remove that block from the startup file')
     voice_cmd = sub.add_parser('voice', help='Orbit\'s voice: events said aloud (done, waiting for you, stopped by an '
-                                              'error, a move). on | off | auto (built in: while Claude Code\'s /voice is '
+                                              'error, a move); what you hear, not what you say. on | off | auto (built in: while Claude Code\'s /voice is '
                                               'on) | reset | status | stop | say TEXT | engines | install NAME | use NAME '
                                               '| remove NAME [--session [ID] | --global] [--voice NAME] [--sentences N] '
                                               '[--allow-remote]')
