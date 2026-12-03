@@ -1,0 +1,404 @@
+"""Orbit's own listening: heard only when called, written down on this Mac, then a move or a message.
+
+The user, 2026-12-03: "올빗 자체 듣기(STT)로 말하기·세션 고르기" (D29) and the two ways of calling it (D33): hold, heard
+while the shortcut is held; listen, one press and heard until the words end (a quiet moment), stopped by itself.
+
+    cosmos-orbit listen [--how hold|listen]      one turn: record, write down, act, say what was done
+    cosmos-orbit voice listen hold|listen         how the shortcut listens (also said: "올빗 듣기 홀드로")
+    cosmos-orbit voice hotkey on [--key K] | off | status     the shortcut itself (hotkey.py)
+
+Nothing listens between calls. Recorded by ffmpeg from the default microphone, 16 kHz mono (what Whisper reads;
+mlx-whisper needs ffmpeg itself), and written down by the STT engine chosen with `cosmos-orbit voice use whisper`
+(voice_engines.py: on this Mac, nothing sent out). The recording is removed once it is written down. Measured
+2026-12-03 on an M4 Pro: ffmpeg's ":default" input records from a cmux pane and from a launchd job alike.
+
+Hold: recorded until the shortcut is let go (hotkey.py leaves a stop file; from a terminal, Enter). A press shorter
+than HOLD_TAP is taken as a listen, so a tap is not lost. Listen: recorded until QUIET_END of quiet after the words,
+or nothing heard in START_WAIT; a second press ends it at once. Either way at most MAX_SECONDS. Nothing heard (no
+voice in the levels) is not sent to the engine at all: Whisper writes "시청해 주셔서 감사합니다" for a quiet room.
+
+What was heard, in this order (as the prompt hook would take it, cli._voice_prompt):
+  - Orbit's own switches: "올빗 음성 꺼", "보이스 탭으로", "올빗 듣기 홀드로" (voice.py), "코덱스 멈춰" (codex_voice.py);
+  - a move: "루미 위젯으로", "옆 칸으로", "3번으로" (go.py), and the answer to a question it asked ("맞아", "2번");
+  - anything else is typed into the pane the keyboard is in and sent, when that pane runs Claude Code or Codex (its
+    own prompt hook still sees it). Another pane (a shell would run it) is not typed into; a pane holding the user's
+    draft refuses the keys (typist.py, never --force). Then the words are left on the clipboard and Orbit says so.
+What was done is said in a few words through Orbit's voice, unless that is turned off.
+"""
+import array
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import wave
+
+RATE = 16000
+STEP = 0.05                     # seconds of sound per level reading
+HOWS = ('hold', 'listen')
+BUILT_IN_HOW = 'listen'
+START_WAIT = 8.0                # listen: no words within this long ends it
+QUIET_END = 1.2                 # listen: this long quiet after the words ends it
+MIN_VOICE = 0.3                 # this much voice is words; a click or a breath is shorter
+HOLD_TAP = 0.4                  # hold: let go sooner than this and it listens on as listen does
+MAX_SECONDS = 60.0
+FLOOR = 250                     # RMS of 16-bit samples below which it is quiet whatever the room
+RATIO = 2.5                     # voice is this many times the quietest moment so far
+CUES = {'start': '/System/Library/Sounds/Tink.aiff', 'stop': '/System/Library/Sounds/Pop.aiff'}
+QUIET_WORDS = re.compile(r'^\s*(?:시청해\s*주셔서\s*감사합니다|구독과\s*좋아요|MBC\s*뉴스|감사합니다|thank\s*you(?:\s*for\s*watching)?)'
+                         r'[.!。\s]*$', re.I)
+AGENT_SCREEN = re.compile(r'OpenAI Codex|>_ Codex|Claude Code|⏵⏵|\? for shortcuts|esc to interrupt', re.I)
+HANGUL = re.compile(r'[가-힣]')
+
+
+def how_value(value):
+    value = str(value or '').strip().lower()
+    return {'tap': 'listen', '리슨': 'listen', '홀드': 'hold'}.get(value, value) if value else None
+
+
+def level(chunk):
+    """The loudness of a chunk of 16-bit little-endian mono samples (root mean square)."""
+    samples = array.array('h')
+    samples.frombytes(bytes(chunk[:len(chunk) // 2 * 2]))
+    if sys.byteorder == 'big':
+        samples.byteswap()
+    if not samples:
+        return 0
+    return int(math.sqrt(sum(s * s for s in samples) / len(samples)))
+
+
+class Ear:
+    """When a turn of listening ends, from one level reading per STEP. The room is the quietest moment so far (three
+    readings averaged) and every reading is judged again against it, so words from the very first moment (the room
+    not yet heard) count once a pause shows the room."""
+
+    def __init__(self, how):
+        self.how = how
+        self.seconds = 0.0
+        self.levels = []
+        self.room = None
+        self.voice = 0.0
+        self.quiet = 0.0
+
+    @property
+    def heard(self):
+        return self.voice >= MIN_VOICE
+
+    def threshold(self):
+        return max(FLOOR, (self.room or 0) * RATIO)
+
+    def feed(self, value):
+        """None to go on, else why it ends: 'quiet' (words, then quiet), 'nothing' (no words in time), 'limit'."""
+        self.seconds += STEP
+        self.levels.append(value)
+        if len(self.levels) >= 3:
+            average = sum(self.levels[-3:]) / 3.0
+            self.room = average if self.room is None else min(self.room, average)
+        line = self.threshold()
+        self.voice = STEP * sum(1 for level_ in self.levels if level_ >= line)
+        self.quiet = 0.0
+        for level_ in reversed(self.levels):
+            if level_ >= line:
+                break
+            self.quiet += STEP
+        if self.seconds >= MAX_SECONDS:
+            return 'limit'
+        if self.how == 'listen':
+            if self.heard and self.quiet >= QUIET_END:
+                return 'quiet'
+            if not self.heard and self.seconds >= START_WAIT:
+                return 'nothing'
+        return None
+
+
+def record(how, source, stopped=lambda: False, ear=None, started=None):
+    """Read the source (byte chunks of STEP seconds) until the turn ends: (pcm, why, ear). why: 'quiet', 'nothing',
+    'limit', 'let go' (hold), 'pressed again' (listen), 'ended' (the source ran out). stopped() is read as events:
+    only its turning true counts, so the tap a hold took as a listen does not also end that listen."""
+    ear = ear or Ear(how)
+    pcm = bytearray()
+    was = False
+    for chunk in source:
+        if not pcm and started:
+            started()
+        pcm += chunk
+        why = ear.feed(level(chunk))
+        now = bool(stopped())
+        event, was = now and not was, now
+        if not why and event:
+            if ear.how == 'hold' and ear.seconds < HOLD_TAP:
+                ear.how = 'listen'                       # a tap: listened to until the words end
+            elif ear.how == 'hold':
+                why = 'let go'
+            else:
+                why = 'pressed again'
+        if why:
+            return bytes(pcm), why, ear
+    return bytes(pcm), 'ended', ear
+
+
+def _ffmpeg(environ=None):
+    env = os.environ if environ is None else environ
+    return shutil.which('ffmpeg', path=env.get('PATH')) or next(
+        (p for p in ('/opt/homebrew/bin/ffmpeg', '/usr/local/bin/ffmpeg') if os.access(p, os.X_OK)), None)
+
+
+def microphone(ffmpeg, device='default'):
+    """Chunks of STEP seconds from the microphone, through ffmpeg, until the reader stops asking."""
+    argv = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-f', 'avfoundation', '-i', ':' + device,
+            '-ac', '1', '-ar', str(RATE), '-f', 's16le', '-']
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    size = int(RATE * STEP) * 2
+    got = False
+    try:
+        while True:
+            chunk = process.stdout.read(size)
+            if not chunk:
+                break
+            got = True
+            yield chunk
+    finally:
+        process.terminate()
+        try:
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+        if not got:
+            said = (process.stderr.read() or b'').decode('utf-8', 'replace').strip()
+            raise RuntimeError('the microphone gave nothing (ffmpeg: %s)' % (said[-300:] or 'no error output'))
+
+
+def write_wav(path, pcm):
+    with wave.open(str(path), 'wb') as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(RATE)
+        out.writeframes(pcm)
+    return Path(path)
+
+
+def cue(name, play=None):
+    """A short sound: the microphone is open (start) or closed (stop). Never waited for."""
+    sound = CUES.get(name)
+    if play is not None:
+        return play(name)
+    if os.environ.get('ORBIT_LISTEN_CUES') == 'off' or not sound or not os.path.exists(sound) or not shutil.which('afplay'):
+        return None
+    try:
+        return subprocess.Popen(['afplay', sound], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True).pid
+    except OSError:
+        return None
+
+
+def how_now(store):
+    """How the shortcut listens: the voice section's 'listen' (voice listen hold|listen), else listen."""
+    from .continuity import read_settings
+    section = (read_settings(store)[0] or {}).get('voice')
+    section = section if isinstance(section, dict) else {}
+    return how_value(section.get('listen')) if how_value(section.get('listen')) in HOWS else BUILT_IN_HOW
+
+
+def stop_file(home, pid=None):
+    return Path(home) / 'voice' / ('listen.%d.stop' % (pid or os.getpid()))
+
+
+def recording_file(home, pid=None):
+    return Path(home) / 'voice' / ('listen.%d.rec' % (pid or os.getpid()))
+
+
+def agent_of(store, surface, screen):
+    """'claude', 'codex' or 'agent' when the pane runs one (Orbit's own record of the pane, else its screen), else None."""
+    if store is not None and surface:
+        try:
+            row = store.db.execute('SELECT host FROM terminals WHERE lower(target)=lower(?) ORDER BY at DESC LIMIT 1',
+                                   (surface,)).fetchone()
+            if row and row[0] in ('claude', 'codex'):
+                return row[0]
+        except Exception:  # noqa: BLE001 - the screen still tells
+            pass
+    lines = [line for line in str(screen or '').splitlines() if line.strip()]
+    return 'agent' if AGENT_SCREEN.search('\n'.join(lines[:6] + lines[-8:])) else None
+
+
+def clipboard(text, run=None):
+    try:
+        if run is not None:
+            return run(['pbcopy'], text) == 0
+        done = subprocess.run(['pbcopy'], input=text, text=True, capture_output=True, timeout=5)
+        return done.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _speaker(store, environ):
+    from . import voice
+
+    def speak(text):
+        try:
+            if voice.effective(store, None, environ)['setting'] == 'off':
+                return None
+            return voice.announce(store, text, None, environ, force=True)
+        except Exception:  # noqa: BLE001 - what was done still stands
+            return None
+    return speak
+
+
+def act(store, text, environ=None, run=None, speak=None, typer=None, copy=None, spawn=None):
+    """What was heard, done (see the module's text): {'did': 'switch'|'codex'|'move'|'sent'|'kept'|'nothing',
+    'said': the words said aloud, 'reason': what Orbit did, 'pane'?}."""
+    from . import codex_voice, go, typist, voice
+    env = dict(os.environ if environ is None else environ)
+    speak = speak or _speaker(store, env)
+    text = ' '.join(str(text or '').split())
+    if not text:
+        line = '아무 말도 못 들었어요.'
+        speak(line)
+        return {'did': 'nothing', 'said': line, 'reason': 'Orbit: nothing heard.'}
+    view = go.layout(env, run)
+    active = ((view or {}).get('active') or {}).get('surface')
+    if active and not (env.get('CMUX_SURFACE_ID') or env.get('CMUX_PANEL_ID')):
+        env['CMUX_SURFACE_ID'] = active                # the keyboard's pane stands where a prompt would come from
+    payload = {'prompt': text, 'cwd': os.getcwd(), 'session_id': None, 'hook_event_name': 'UserPromptSubmit'}
+    said = []
+
+    def tell(line):
+        said.append(line)
+        return speak(line)
+    done = voice.on_prompt(store, payload, speak=tell)
+    if done:
+        return {'did': 'switch', 'said': ' '.join(said), 'reason': done.get('reason')}
+    done = codex_voice.on_prompt(store, payload, None, environ=env, run=run, speak=tell, spawn=spawn)
+    if done:
+        return {'did': 'codex', 'said': ' '.join(said), 'reason': done.get('reason')}
+    done = go.on_prompt(store, payload, None, environ=env, run=run, speak=tell)
+    if done:
+        return {'did': 'move', 'said': ' '.join(said), 'reason': done.get('reason')}
+    if not view or not active:
+        return _kept(text, '터미널 칸을 찾지 못해서 보내지 않았어요.', 'no cmux pane', speak, copy, run)
+
+    def reader(surface):
+        if run is not None:
+            code, out = run([view['cli'], 'read-screen', '--surface', surface, '--lines', '40'], env)
+            return out if code == 0 else ''
+        return typist.read_pane({'cli': view['cli'], 'kind': 'cmux', 'target': surface}, surface)
+    kind = agent_of(store, active, reader(active))
+    workspace, terminal = go.place(view, active)
+    name = go.label(workspace, terminal) if terminal else active
+    if not kind:
+        return _kept(text, '여기는 클로드나 코덱스 칸이 아니라서 보내지 않았어요.', '%s runs neither Claude Code nor '
+                     'Codex' % name, speak, copy, run, active)
+    target = {'cli': view['cli'], 'kind': 'cmux', 'target': active}
+    steps = [('text', text), ('key', 'enter')]
+    try:
+        (typer or typist.run)(target, steps)
+    except RuntimeError as error:
+        return _kept(text, '입력칸에 쓰던 글이 있어서 보내지 않았어요.' if 'draft' in str(error).lower() else
+                     '보내지 못했어요.', '%s refused the keys: %s' % (name, error), speak, copy, run, active)
+    line = '보냈어요.'
+    speak(line)
+    return {'did': 'sent', 'said': line, 'pane': active, 'kind': kind,
+            'reason': 'Orbit: typed what was heard into %s and sent it.' % name}
+
+
+def _kept(text, line, why, speak, copy, run, pane=None):
+    kept = (copy or (lambda words: clipboard(words, run)))(text)
+    line += ' 받아 적은 말은 클립보드에 있어요.' if kept else ''
+    speak(line)
+    result = {'did': 'kept', 'said': line, 'reason': 'Orbit: not sent (%s); %s' % (
+        why, 'the words are on the clipboard' if kept else 'the clipboard could not be written')}
+    if pane:
+        result['pane'] = pane
+    return result
+
+
+def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=None, run=None, speak=None,
+         typer=None, copy=None, play=None, korean=True, spawn=None):
+    """One call: record (how: hold, listen; None: the setting), write down, act. A dict of what happened."""
+    from . import voice_engines
+    env = os.environ if environ is None else environ
+    home = Path(store.home)
+    how = how_value(how) or how_now(store)
+    if how not in HOWS:
+        raise ValueError('How to listen is hold or listen')
+    speak = speak or _speaker(store, env)
+    if transcriber is None:
+        engine = voice_engines.runner(store, 'stt')
+        if not engine:
+            line = '받아쓰기 엔진이 없어요. 터미널에서 코스모스 올빗 보이스 인스톨 위스퍼를 실행해 주세요.'
+            speak(line)
+            return {'did': 'no engine', 'said': line, 'reason': 'No STT engine chosen and ready: cosmos-orbit voice '
+                                                              'install whisper (it is chosen once installed)'}
+
+        def transcriber(path):
+            return voice_engines.transcribe(engine, path, korean, where=path.parent)
+    (home / 'voice').mkdir(parents=True, exist_ok=True)
+    stop, marker = stop_file(home), recording_file(home)
+    if stopped is None:
+        def stopped():                                  # one stop file is one event: read, then gone
+            if not stop.exists():
+                return False
+            try:
+                stop.unlink()
+            except OSError:
+                pass
+            return True
+    if source is None:
+        ffmpeg = _ffmpeg(env)
+        if not ffmpeg:
+            line = '녹음하려면 ffmpeg가 필요해요.'
+            speak(line)
+            return {'did': 'no recorder', 'said': line, 'reason': 'ffmpeg is needed to record (brew install ffmpeg)'}
+        source = microphone(ffmpeg)
+    marker.write_text(how)
+    try:
+        pcm, why, ear = record(how, source, stopped, started=lambda: cue('start', play))
+    except RuntimeError as error:
+        line = '마이크를 열지 못했어요.'
+        speak(line)
+        return {'did': 'no microphone', 'said': line, 'reason': str(error)}
+    finally:
+        for path in (marker, stop):
+            try:
+                path.unlink()
+            except OSError:
+                pass
+    cue('stop', play)
+    result = {'how': how, 'ended': why, 'seconds': round(ear.seconds, 2), 'voice_seconds': round(ear.voice, 2)}
+    if not ear.heard:
+        return dict(result, **act(store, '', env, run, speak, typer, copy, spawn))
+    folder = Path(tempfile.mkdtemp(prefix='listen.', dir=str(home / 'voice')))
+    try:
+        heard = transcriber(write_wav(folder / 'heard.wav', pcm))
+    except RuntimeError as error:
+        line = '받아 적지 못했어요.'
+        speak(line)
+        return dict(result, did='not written', said=line, reason=str(error))
+    finally:
+        shutil.rmtree(str(folder), ignore_errors=True)
+    heard = ' '.join(str(heard or '').split())
+    if QUIET_WORDS.match(heard) and ear.voice < 1.5:
+        result['dropped'] = heard                       # what Whisper writes for a short noise, not words
+        heard = ''
+    result['heard'] = heard
+    return dict(result, **act(store, heard, env, run, speak, typer, copy, spawn))
+
+
+def from_terminal_stop(stream=None):
+    """For `cosmos-orbit listen --how hold` typed in a terminal: held until Enter."""
+    import select
+    stream = stream or sys.stdin
+    if not hasattr(stream, 'isatty') or not stream.isatty():
+        return lambda: False
+
+    def pressed():
+        ready, _, _ = select.select([stream], [], [], 0)
+        if ready:
+            stream.readline()
+            return True
+        return False
+    return pressed

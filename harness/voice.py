@@ -654,19 +654,22 @@ def control(text):
     return VERBS[match.group('verb').lower()] if match else None
 
 
-def on_prompt(store, payload):
+def on_prompt(store, payload, speak=None):
     """The prompt hook's part (the user, 2026-12-03: "이 기능도 온오프를 자유롭게 할 수 있어야 해"): "올빗 음성 꺼/켜/자동"
     sets Orbit's voice for every session (as `cosmos-orbit voice off|on|auto --global` does), says so, and the prompt
-    goes no further. None for any other prompt."""
+    goes no further. None for any other prompt. speak: what says the answer (listen.py), else announce()."""
+    how = listen_control(payload.get('prompt'))
+    if how:
+        return on_listen_prompt(store, payload, how, speak)
     claude = claude_control(payload.get('prompt'))
     if claude:
-        return on_claude_prompt(store, payload, claude)
+        return on_claude_prompt(store, payload, claude, speak)
     want = control(payload.get('prompt'))
     if not want:
         return None
     session = payload.get('session_id')
     configure(store, 'global', mode=want)
-    announce(store, SAID_ON_CHANGE[want], session, force=True)
+    (speak or (lambda text: announce(store, text, session, force=True)))(SAID_ON_CHANGE[want])
     state = effective(store, session, cwd=payload.get('cwd'))
     return {'decision': 'block', 'reason': 'Orbit: voice %s for every session; here it is now %s (%s).'
             % (want, state['mode'], state['mode_source'])}
@@ -794,7 +797,7 @@ def said_for_claude(result, english=False):
     return line
 
 
-def on_claude_prompt(store, payload, want):
+def on_claude_prompt(store, payload, want, speak=None):
     """"보이스 탭으로" and the like (claude_control): Claude Code's /voice set as asked, the change said (unless Orbit's
     own voice was turned off: then nothing is said), and the prompt goes no further."""
     session = payload.get('session_id')
@@ -806,7 +809,7 @@ def on_claude_prompt(store, payload, want):
     english = not HANGUL.search(str(payload.get('prompt') or ''))
     line = said_for_claude(result, english)
     if effective(store, session, cwd=cwd)['setting'] != 'off':
-        announce(store, line, session, force=True)
+        (speak or (lambda text: announce(store, text, session, force=True)))(line)
     here = result['here']
     reason = ("Orbit: Claude Code's /voice is now %s in %s (voice.mode, voiceEnabled; every other key kept); every "
               "running Claude Code takes it at the next key press." % (
@@ -818,6 +821,48 @@ def on_claude_prompt(store, payload, want):
         reason += ' Here %s overrides it: %s.' % (result['overridden_by'],
                                                   here['mode'] if here['enabled'] else 'off')
     return {'decision': 'block', 'reason': reason + ' ' + line}
+
+
+LISTEN_CONTROL = re.compile(
+    r'^\s*(?:음+[,.]?\s*)?(?:(?:올빗|orbit)\s*(?:의\s*)?)?(?:듣기|받아쓰기|listen(?:ing)?)\s*[,.]?\s*'
+    r'(?:(?:모드|방식|mode)\s*)?(?:를|을|은|는)?\s*(?P<how>홀드|hold|리슨|listen|탭|tap)\s*'
+    r'(?:(?:모드|방식|mode)\s*)?(?:으로|로)?\s*'
+    r'(?:(?:바꿔|바꾸어|바꿔서|변경해|전환해|설정해|해|돌려)\s*)?(?:줘요|줘|주세요|줄래|요)?\s*[.!?。]*\s*$', re.I)
+LISTEN_HOWS = {'홀드': 'hold', 'hold': 'hold', '리슨': 'listen', 'listen': 'listen', '탭': 'listen', 'tap': 'listen'}
+SAID_ON_LISTEN = {'hold': '올빗 듣기를 홀드로 바꿨어요. 단축키를 누르고 있는 동안만 들어요.',
+                  'listen': '올빗 듣기를 리슨으로 바꿨어요. 한 번 누르면 말이 끝날 때까지 듣고 알아서 멈춰요.'}
+
+
+def listen_control(text):
+    """'hold' or 'listen' for a prompt that only asks how Orbit's own listening works ("올빗 듣기 홀드로", "듣기 방식
+    리슨으로 바꿔 줘", "listen hold"), else None: "듣기 평가 문제 만들어 줘" goes on to the model. Claude Code's own
+    /voice hold/tap is claude_control ("보이스 홀드로")."""
+    match = LISTEN_CONTROL.match(str(text or ''))
+    return LISTEN_HOWS[match.group('how').lower()] if match else None
+
+
+def set_listen(store, how):
+    """How the shortcut listens, for every session from its next press (listen.py reads it at each press)."""
+    from .continuity import settings_path, update_settings
+    if how not in ('hold', 'listen'):
+        raise ValueError('How to listen is hold or listen')
+    before = []
+
+    def apply(section):
+        before.append(section.get('listen'))
+        section['listen'] = how
+    update_settings(store, apply, SECTION)
+    return {'listen': how, 'was': before[0] if before else None, 'settings_file': str(settings_path(store))}
+
+
+def on_listen_prompt(store, payload, how, speak=None):
+    """"올빗 듣기 홀드로" and the like (listen_control): set for every session, said, and the prompt goes no further."""
+    session = payload.get('session_id')
+    result = set_listen(store, how)
+    if effective(store, session, cwd=payload.get('cwd'))['setting'] != 'off':
+        (speak or (lambda text: announce(store, text, session, force=True)))(SAID_ON_LISTEN[how])
+    return {'decision': 'block', 'reason': "Orbit: its own listening is now %s for every session (%s), from the "
+            "shortcut's next press. %s" % (how, result['settings_file'], SAID_ON_LISTEN[how])}
 
 
 def configure(store, scope, session=None, mode=None, voice=None, sentences=None, reset=False):

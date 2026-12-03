@@ -156,11 +156,16 @@ def main(argv=None):
                                               '| remove NAME | claude [hold|tap|on|off] [--session [ID] | --global] '
                                               '[--voice NAME] [--sentences N] [--allow-remote]. "claude tap|hold|off|on" '
                                               'sets Claude Code\'s own /voice (what you say) as "/voice tap|hold|off" '
-                                              'does, also said as "보이스 탭으로", "보이스 홀드로", "클로드 보이스 꺼"')
+                                              'does, also said as "보이스 탭으로", "보이스 홀드로", "클로드 보이스 꺼". '
+                                              '"listen hold|listen" sets how Orbit\'s own listening ends (also said: '
+                                              '"올빗 듣기 홀드로"); "hotkey on [--key K]|off|status" the shortcut that '
+                                              'calls it (macOS)')
     voice_cmd.add_argument('action', nargs='?', choices=('on', 'off', 'auto', 'reset', 'status', 'stop', 'say', 'engines',
-                                                         'install', 'use', 'remove', 'claude'))
+                                                         'install', 'use', 'remove', 'claude', 'listen', 'hotkey'))
     voice_cmd.add_argument('text', nargs='?', help='say: the words to read now; install, use, remove: the engine; '
-                           'claude: hold, tap, on or off (none: how Claude Code\'s /voice is set)')
+                           'claude: hold, tap, on or off (none: how Claude Code\'s /voice is set); listen: hold or '
+                           'listen; hotkey: on, off, status (run: the login item itself)')
+    voice_cmd.add_argument('--key', help='hotkey on: the shortcut, keys joined by + (built in ctrl+shift+space)')
     voice_cmd.add_argument('--allow-remote', action='store_true', help='install or use an engine that sends what it '
                            'reads out of this machine (edge)')
     voice_cmd.add_argument('--session', nargs='?', const='', default=None, metavar='ID',
@@ -169,6 +174,14 @@ def main(argv=None):
     voice_cmd.add_argument('--voice', dest='voice_name', help='the voice to read with (global; default: Yuna for Korean, '
                            'else the system voice; "" removes it)')
     voice_cmd.add_argument('--sentences', type=int, help='how many sentences of an answer are read (global; built in 3)')
+    listen_cmd = sub.add_parser('listen', help='Orbit\'s own listening, once: record from the microphone until you '
+                                               'stop (hold: Enter here, or let go of the shortcut; listen: the words '
+                                               'end), write it down on this Mac (cosmos-orbit voice install whisper), '
+                                               'then move to the session named or send it to the Claude Code or Codex '
+                                               'pane the keyboard is in, and say what was done')
+    listen_cmd.add_argument('--how', choices=('hold', 'listen'), help='built in: cosmos-orbit voice listen')
+    listen_cmd.add_argument('--english', action='store_true', help='written down as English (built in: Korean)')
+    listen_cmd.add_argument('--from-hotkey', action='store_true', help=argparse.SUPPRESS)
     go_cmd = sub.add_parser('go', help='Move the screen and the keyboard to the cmux session named (a workspace name, its '
                                           'number from the top, a pane title, "옆 칸", "다음"); without a name: what can be named')
     go_cmd.add_argument('name', nargs='*')
@@ -952,6 +965,13 @@ def main(argv=None):
                 if not result.get('moved') and not result.get('here') and not result.get('asked'):
                     print(json.dumps(result, ensure_ascii=False, indent=2))
                     return 1
+        elif args.command == 'listen':
+            from . import listen
+            stopped = None if args.from_hotkey or (args.how or listen.how_now(store)) != 'hold' else (
+                listen.from_terminal_stop())
+            if stopped is not None:
+                print('듣고 있어요. 다 말했으면 Enter (listening; press Enter when done)', file=sys.stderr, flush=True)
+            result = listen.turn(store, args.how, korean=not args.english, stopped=stopped)
         elif args.command == 'voice':
             from . import voice
             from .offload import here_session
@@ -978,6 +998,32 @@ def main(argv=None):
                     result = {'claude_voice': {True: 'on', False: 'off'}.get(heard, 'unset'), 'file': heard_from,
                               'mode': mode, 'mode_file': mode_from,
                               'set': 'cosmos-orbit voice claude hold|tap|on|off (or say "보이스 탭으로")'}
+            elif args.action == 'listen':
+                from . import listen
+                if args.text:
+                    how = listen.how_value(args.text)
+                    if how not in listen.HOWS:
+                        raise ValueError('cosmos-orbit voice listen hold|listen')
+                    result = voice.set_listen(store, how)
+                    result['said'] = voice.SAID_ON_LISTEN[how]
+                else:
+                    result = {'listen': listen.how_now(store), 'set': 'cosmos-orbit voice listen hold|listen (or say '
+                                                                      '"올빗 듣기 홀드로")'}
+            elif args.action == 'hotkey':
+                from . import hotkey
+                what = (args.text or 'status').strip().lower()
+                if what == 'on':
+                    result = hotkey.install(store, args.key)
+                elif what == 'off':
+                    result = hotkey.uninstall(store)
+                elif what == 'status':
+                    result = hotkey.status(store)
+                elif what == 'run':
+                    from .service import _program
+                    program, extra = _program()
+                    return hotkey.run(store.home, args.key or hotkey._settings_key(store), program, extra)
+                else:
+                    raise ValueError('cosmos-orbit voice hotkey on [--key K] | off | status')
             elif args.action == 'stop':
                 result = {'stopped': voice.stop(store.home, session if args.session is not None else None)}
             elif args.action == 'say':
