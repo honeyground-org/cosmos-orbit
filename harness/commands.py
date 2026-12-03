@@ -107,6 +107,17 @@ GROUPS = [
          'makes a plain `claude` or `codex` typed in such a pane ask first whether to take that session up: yes resumes '
          'it in the folder it started in, no starts afresh. A new session started there is told about it first, at its '
          'start and its first prompt, in place of a closed task that only reads alike. ORBIT_TAKE_UP=off: no question.'),
+        ('cosmos-orbit voice on|off|reset [--session [ID] | --global]   ·   voice [--voice NAME] [--sentences N]   ·   voice stop   ·   voice say TEXT',
+         'Answers read aloud, on from the install (voice off --global turns it off). When a turn ends, the session in '
+         'the pane the keyboard is in reads the start of its answer, without code, tables, links or paths (3 sentences '
+         'built in); any other session says one line ("<workspace> 세션이 답을 마쳤어요"). One voice at a time; new input '
+         'in a session stops what it was reading, voice stop stops all. Korean answers use a Korean voice (Yuna first). '
+         'This session by default, ORBIT_VOICE=on|off for a terminal, or --global; without a value: what applies here.'),
+        ('cosmos-orbit go [NAME]   ·   in a session: "루미 위젯으로 옮겨 줘", "3번으로 가", "옆 칸으로", "다음으로"',
+         'Move the screen and the keyboard to another cmux session: a workspace by its sidebar name or number, a pane '
+         'by its tab title, the other pane, the next or previous workspace. Said or typed as a short prompt it is not '
+         'sent to the model; a name nothing matches goes on to the model, several alike are named back and nothing '
+         'moves. The move is said aloud when answers are read aloud. Without a name: what can be named.'),
         ('cosmos-orbit verify TASK_ID', 'Recheck a claimed result now: fixed checks plus one independent review. Missing evidence is not completion.'),
         ('cosmos-orbit lessons', 'Corrections repeated across tasks: candidates for a guard rule, counted from the ledger.'),
         ('cosmos-orbit evolve   ·   cosmos-orbit evolve --reset-learned', 'What this installation learned locally from the executor\'s decisions (never in the code), or forget it.'),
