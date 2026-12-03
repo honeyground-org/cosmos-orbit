@@ -45,7 +45,8 @@ RECORD_STEP = 10_000          # store a measurement when it moved this much (kee
 INVITE_TTL_SECONDS = 12 * 3600  # an open handoff nobody took expires (observed: taken 18 hours later by unrelated work)
 OPEN_STATES = ('recommended', 'asked', 'checkpointed', 'told', 'auto', 'auto_failed')
 INVITING_STATES = ('checkpointed', 'told', 'auto', 'auto_failed')
-MODES = ('tell', 'auto')      # 'tell' (default): ask the user to type /clear · 'auto': type it where a typist exists
+MODES = ('tell', 'auto')      # 'auto' (default): Orbit types /clear where a typist or the mod exists, and asks the user
+#                               only where neither does · 'tell': always ask the user to type /clear
 
 
 # ---------------------------------------------------------------- settings
@@ -230,7 +231,10 @@ def clear_threshold(store, root=None, global_default=False, host=None):
 
 
 def handoff_mode(store):
-    return 'auto' if _section(read_settings(store)[0]).get('mode') == 'auto' else 'tell'
+    """'auto' unless set to 'tell'. The user, 2026-12-03: "가끔 /clear 하시면 이어서 작업이 됩니다. 이렇게만 하고 멈춰 있는
+    경우가 있어. 질문을 기다리는 형태가 아니면 멈춰 있지 않도록 해." Where nothing can type (no cmux, tmux or mod) auto
+    tells the user as tell does, so the default only stops asking where Orbit can do it itself."""
+    return 'tell' if _section(read_settings(store)[0]).get('mode') == 'tell' else 'auto'
 
 
 def background_on(store):

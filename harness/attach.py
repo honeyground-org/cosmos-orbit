@@ -2285,7 +2285,9 @@ def context_decision(store, task, settle=False, message_only=False):
             "Orbit: this session's context is %s tokens (handoff point %s). Record a checkpoint now so a fresh session can "
             "continue without re-reading it: %s checkpoint %s --next '<the next concrete step>' --notes '<approach, decisions "
             "and anything the ledger does not already hold>' [--file <file in progress>] plus the handoff summary below. "
-            "Keep it short; goal, corrections, evidence and verdicts are already in the ledger. Then end the turn.\n"
+            "Keep it short; goal, corrections, evidence and verdicts are already in the ledger. Then end the turn. Do not "
+            "ask the user to type /clear or /new: Orbit starts the fresh context itself where it can and says so itself "
+            "where it cannot. If the work waits for the user's answer, end this answer with that question.\n"
             % (_k(live.get('tokens')), _k(state.get('limit')), prefix, task['id'])) + request_text(data, task, prefix, task['id'])}
         new_state = 'asked'
     elif state.get('state') in ('checkpointed',) or (state.get('state') == 'recommended' and closed):
@@ -2308,7 +2310,9 @@ def context_decision(store, task, settle=False, message_only=False):
                        if seconds else ''))
         elif checkpointed and not closed and handoff_mode(store) == 'auto' and data.get('host') in ('claude', 'codex') \
                 and (detect() or (data.get('host') == 'claude' and mod_present(store, live.get('session')))):
+            waiting = '' if asks else open_question(task)
             body = (('This answer asks you something, so nothing starts before you reply. ' if asks else '')
+                    + ('Orbit waits for your answer to: %s — nothing goes on before it. ' % waiting if waiting else '')
                     + 'Your next request starts a fresh context by itself (auto handoff) and is carried over with the end '
                     'of this answer; a question is answered here first. Back to asking: cosmos-orbit context tell')
         else:
@@ -2335,6 +2339,22 @@ def context_decision(store, task, settle=False, message_only=False):
     except (RuntimeError, ValueError):
         return None
     return reply
+
+
+def open_question(task):
+    """The question the work waits on when the last answer did not ask it again (a question recorded with an earlier
+    claim): its words, or ''. 2026-12-01 17:10 KST a session stopped at its handoff with an answer that only spoke of
+    the handoff; Orbit waited 54 minutes for a decision asked two answers before, and the screen showed no question.
+    The user, 2026-12-03: "가끔 /clear 하시면 이어서 작업이 됩니다. 이렇게만 하고 멈춰 있는 경우가 있어. 질문을 기다리는
+    형태가 아니면 멈춰 있지 않도록 해." So the handoff notice names what it waits for."""
+    from .manager import diagnose
+    try:
+        row = diagnose(task)
+    except Exception:  # noqa: BLE001 - the notice goes without the question
+        return ''
+    if row.get('reason') != 'waiting_for_user':
+        return ''
+    return str(row.get('next') or '').replace('Nothing until the user answers: ', '', 1).strip()
 
 
 def _k(value):

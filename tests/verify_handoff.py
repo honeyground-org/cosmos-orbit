@@ -162,9 +162,12 @@ def main():
     try:
         typist.detect = lambda env=None: fake
         typist.spawn = lambda terminal, steps, log, home=None, task=None: typed.append((terminal, steps, task))
+        check('the handoff mode is auto when nothing is set (2026-12-03: a stop is not left at "type /clear")',
+              continuity.handoff_mode(store) == 'auto')
+        continuity.set_handoff_mode(store, 'tell')
         tid_e, pay_e, _, told_e = tell(store, root_e, base, 'e1')
         out = attach.handle(store, 'prompt', dict(pay_e, prompt='Also add CSV export for the report'), 'claude')
-        check('tell mode (default): the request goes through, nothing typed (control)', out is None or 'decision' not in out)
+        check('tell mode (set): the request goes through, nothing typed (control)', out is None or 'decision' not in out)
         check('…and nothing was typed', not typed)
         continuity.set_handoff_mode(store, 'auto')
         root_f = make_repo(base, 'repo-auto-2')
