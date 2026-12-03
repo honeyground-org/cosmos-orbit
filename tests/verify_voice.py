@@ -13,8 +13,10 @@ fake speech engine; nothing is said aloud and no real screen moves.
 ④ the session you are looking at is the pane the keyboard is in, not its workspace: the other pane of the same
    workspace, a pane of a workspace with several, and a workspace with one pane are each named for one line;
    control: outside cmux every answer is the one you are looking at
-⑤ on from the install: no setting reads on (built-in); ORBIT_VOICE=off, voice off --global and a session's own
-   setting each turn it off or on (controls)
+⑤ heard while Claude Code's /voice is on, nothing to turn on in Orbit: /voice on (what Claude Code writes, and the
+   older voiceEnabled alone) reads on, /voice off and never turned on read off; a project's settings override the
+   user's, a managed policy's off wins, an unreadable file is not on; ORBIT_VOICE=off, voice off --global and a
+   session's own setting override /voice (controls) and voice reset follows it again
 ⑥ through the real Stop hook (cosmos-orbit hook stop): the focused pane reads the start of its answer without code,
    tables, links or paths, another pane says one line; controls: claude -p, codex exec, ORBIT_VOICE=off, a turn
    Orbit sends back and attach.handle called in-process say nothing
@@ -44,7 +46,7 @@ sys.path.insert(0, str(ROOT))
 os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 for name in ('ORBIT', 'COSMOS_ORBIT', 'ORBIT_VOICE', 'ORBIT_VOICE_ENGINE', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID',
              'TMUX', 'TMUX_PANE', 'CMUX_SURFACE_ID', 'CMUX_PANEL_ID', 'CMUX_WORKSPACE_ID', 'CMUX_BUNDLED_CLI_PATH',
-             'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT'):
+             'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CONFIG_DIR', 'CLAUDE_PROJECT_DIR'):
     os.environ.pop(name, None)
 
 from harness import attach, go, voice  # noqa: E402
@@ -60,6 +62,26 @@ def check(label, ok, detail=''):
 
 
 WORK = Path(tempfile.mkdtemp(prefix='orbit-voice-'))
+
+
+def slash_voice(on, config, mode='hold', **more):
+    """What Claude Code's /voice writes to the user's settings (2.1.335): both keys, the mode kept."""
+    path = Path(config) / 'settings.json'
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = {}
+    data['voiceEnabled'] = on
+    data['voice'] = dict(data.get('voice') or {}, enabled=on, **({'mode': mode} if on else {}))
+    data.update(more)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+CLAUDE_HOME = WORK / 'claude-home'              # every hook below runs with /voice on unless a check turns it off
+slash_voice(True, CLAUDE_HOME)
+os.environ['CLAUDE_CONFIG_DIR'] = str(CLAUDE_HOME)
+voice.POLICY_FILES = (WORK / 'managed-settings.json',)
 FAKE_CMUX = WORK / 'cmux'
 FAKE_CMUX.write_text('''#!/usr/bin/env python3
 import json, os, sys
@@ -266,17 +288,66 @@ check('④ control: outside cmux every answer is the one you are looking at',
 seen = voice.where(cmux_env('ZZ'))
 check('④ a pane cmux does not show (Codex app-server env): one line, never read in full', seen['focused'] is False)
 
-# ⑤ on from the install
+# ⑤ heard while Claude Code's /voice is on
 fresh = Store(WORK / 'fresh')
+claude_fresh = WORK / 'claude-fresh'
 plain = {k: v for k, v in os.environ.items() if k != 'ORBIT_VOICE'}
+plain['CLAUDE_CONFIG_DIR'] = str(claude_fresh)
+
+
+def heard_mode(session='s1', env=None, cwd=None):
+    state = voice.effective(fresh, session, plain if env is None else env, cwd=cwd)
+    return state['mode'], state['mode_source']
+
+
+check('⑤ /voice never turned on (no Claude Code settings): off', heard_mode() == ('off', 'built-in'), heard_mode())
+claude_fresh.mkdir()
+(claude_fresh / 'settings.json').write_text(json.dumps({'theme': 'dark'}))
+check('⑤ control: Claude Code settings without voice: off', heard_mode() == ('off', 'built-in'), heard_mode())
+slash_voice(True, claude_fresh)
 state = voice.effective(fresh, 's1', plain)
-check('⑤ no setting: on (built-in)', state['mode'] == 'on' and state['mode_source'] == 'built-in', state)
-check('⑤ control: ORBIT_VOICE=off', voice.effective(fresh, 's1', dict(plain, ORBIT_VOICE='off'))['mode'] == 'off')
+check('⑤ /voice on: on, from Claude Code', (state['mode'], state['mode_source'], state['claude_voice_file'])
+      == ('on', 'claude /voice', str(claude_fresh / 'settings.json')), state)
+slash_voice(False, claude_fresh)
+check('⑤ /voice off: off at once (read at the event, nothing cached)', heard_mode() == ('off', 'claude /voice'),
+      heard_mode())
+slash_voice(True, claude_fresh, mode='tap')
+check('⑤ /voice tap: on', heard_mode() == ('on', 'claude /voice'), heard_mode())
+(claude_fresh / 'settings.json').write_text(json.dumps({'voiceEnabled': True}))
+check('⑤ the older voiceEnabled alone: on', heard_mode() == ('on', 'claude /voice'), heard_mode())
+(claude_fresh / 'settings.json').write_text(json.dumps({'voiceEnabled': True, 'voice': {'enabled': False}}))
+check('⑤ voice.enabled is read before voiceEnabled, as Claude Code does', heard_mode() == ('off', 'claude /voice'),
+      heard_mode())
+(claude_fresh / 'settings.json').write_text('{"voice": {"enabled": true,')
+check('⑤ control: an unreadable settings file is not on', heard_mode() == ('off', 'built-in'), heard_mode())
+slash_voice(True, claude_fresh)
+project = WORK / 'project'
+(project / '.claude').mkdir(parents=True)
+(project / '.claude' / 'settings.json').write_text(json.dumps({'voice': {'enabled': False}}))
+check("⑤ a project's settings override the user's /voice", heard_mode(cwd=str(project)) == ('off', 'claude /voice')
+      and heard_mode(env=dict(plain, CLAUDE_PROJECT_DIR=str(project))) == ('off', 'claude /voice'),
+      (heard_mode(cwd=str(project)), heard_mode(env=dict(plain, CLAUDE_PROJECT_DIR=str(project)))))
+(project / '.claude' / 'settings.local.json').write_text(json.dumps({'voiceEnabled': True}))
+check("⑤ the project's settings.local.json before its settings.json", heard_mode(cwd=str(project)) == ('on', 'claude /voice'),
+      heard_mode(cwd=str(project)))
+check('⑤ control: a folder without .claude keeps the user\'s /voice', heard_mode(cwd=str(WORK)) == ('on', 'claude /voice'))
+voice.POLICY_FILES[0].write_text(json.dumps({'voice': {'enabled': False}}))
+check("⑤ a managed policy's off wins over the user's on", heard_mode() == ('off', 'claude /voice'), heard_mode())
+voice.POLICY_FILES[0].write_text(json.dumps({'voice': {'enabled': True}}))
+check('⑤ control: a policy that allows it decides nothing', heard_mode() == ('on', 'claude /voice'), heard_mode())
+voice.POLICY_FILES[0].unlink()
+check('⑤ control: ORBIT_VOICE=off overrides /voice on', heard_mode(env=dict(plain, ORBIT_VOICE='off'))
+      == ('off', 'environment'))
 voice.configure(fresh, 'global', mode='off')
-check('⑤ control: voice off --global', voice.effective(fresh, 's1', plain)['mode'] == 'off')
+check('⑤ control: voice off --global overrides /voice on', heard_mode() == ('off', 'global'), heard_mode())
 voice.configure(fresh, 'session', 's1', mode='on')
-check("⑤ a session's own on beats the global off", voice.effective(fresh, 's1', plain)['mode'] == 'on'
-      and voice.effective(fresh, 's2', plain)['mode'] == 'off')
+check("⑤ a session's own on beats the global off", heard_mode('s1')[0] == 'on' and heard_mode('s2')[0] == 'off')
+voice.configure(fresh, 'global', reset=True)
+voice.configure(fresh, 'session', 's1', reset=True)
+check('⑤ voice reset follows /voice again', heard_mode('s1') == ('on', 'claude /voice'), heard_mode('s1'))
+slash_voice(False, claude_fresh)
+voice.configure(fresh, 'global', mode='on')
+check('⑤ voice on --global speaks with /voice off (Codex alone, no /voice)', heard_mode() == ('on', 'global'))
 
 # ⑥ through the real Stop hook
 ANSWER = ('PR #90을 열었습니다. 테스트는 모두 통과했습니다. 남은 것은 머지 승인입니다. 네 번째 문장은 읽지 않습니다.\n\n'
@@ -293,16 +364,46 @@ base = {'session_id': 'stop-1', 'cwd': str(WORK), 'stop_hook_active': False, 'la
 reset_logs()
 hook('stop', base, cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli'))
 got = heard(1)
-check('⑥ the focused pane reads the start of its answer: three sentences, no code, table, link or path',
-      got == ['PR #90을 열었습니다. 테스트는 모두 통과했습니다. 남은 것은 머지 승인입니다.'], got)
+check('⑥ the focused pane says it is done and its conclusion (the first sentence), not the whole answer',
+      got == ['끝났어요. PR #90을 열었습니다.'], got)
+slash_voice(False, CLAUDE_HOME)
+reset_logs()
+hook('stop', dict(base, session_id='toggle'), cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli'))
+check('⑥ control: /voice off, the same turn says nothing', quiet())
+hook('stop-failure', dict(base, session_id='toggle'), cmux_env('B1', CLAUDE_CODE_ENTRYPOINT='cli'))
+check('⑥ control: /voice off, a session stopped by an error says nothing', quiet())
+slash_voice(True, CLAUDE_HOME)
+reset_logs()
+hook('stop', dict(base, session_id='toggle'), cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli'))
+got = heard(1)
+check('⑥ /voice turned on: the next event of the same session is heard, nothing turned on in Orbit',
+      got == ['끝났어요. PR #90을 열었습니다.'], got)
 reset_logs()
 hook('stop', dict(base, session_id='stop-2'), cmux_env('B1', CLAUDE_CODE_ENTRYPOINT='cli'))
 got = heard(1)
-check('⑥ another pane says one line', got == ['루미 위젯 세션이 답을 마쳤어요.'], got)
+check('⑥ another pane says one line', got == ['루미 위젯 세션이 끝났어요.'], got)
 reset_logs()
 hook('stop', dict(base, session_id='stop-3'), cmux_env('C1', CLAUDE_CODE_ENTRYPOINT='cli'))
 got = heard(1)
-check('⑥ a name that ends in 세션 is not said twice', got == ['루미 위젯, 개발 세션이 답을 마쳤어요.'], got)
+check('⑥ a name that ends in 세션 is not said twice', got == ['루미 위젯, 개발 세션이 끝났어요.'], got)
+reset_logs()
+hook('stop', dict(base, session_id='stop-4', last_assistant_message='설치를 마쳤습니다.\n\n| a | b |\n\n#91 도 머지할까요?'),
+     cmux_env('B1', CLAUDE_CODE_ENTRYPOINT='cli'))
+got = heard(1)
+check('⑥ another pane waiting for an answer says so, with its question', got == ['루미 위젯 세션이 답을 기다려요. #91 도 머지할까요?'],
+      got)
+reset_logs()
+hook('stop', dict(base, session_id='stop-5', last_assistant_message='설치를 마쳤습니다. 어느 쪽으로 할까요?'),
+     cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli'))
+got = heard(1)
+check('⑥ the focused pane waiting for an answer reads the question only', got == ['답을 기다려요. 어느 쪽으로 할까요?'], got)
+reset_logs()
+hook('stop-failure', dict(base, session_id='fail-1'), cmux_env('B1', CLAUDE_CODE_ENTRYPOINT='cli'))
+got = heard(1)
+check('⑥ a session stopped by an error says so, wherever you look', got == ['루미 위젯 세션이 오류로 멈췄어요.'], got)
+reset_logs()
+hook('stop-failure', dict(base, session_id='fail-2'), cmux_env('B1', CLAUDE_CODE_ENTRYPOINT='sdk-cli'))
+check('⑥ control: claude -p stopped by an error says nothing', quiet())
 for label, env, payload, host in (
         ('claude -p', cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='sdk-cli'), base, 'claude'),
         ('ORBIT_VOICE=off', cmux_env('D1', CLAUDE_CODE_ENTRYPOINT='cli', ORBIT_VOICE='off'), base, 'claude')):

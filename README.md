@@ -1129,14 +1129,21 @@ if orbit:   # best effort: a send never fails because of it
 Where it keeps its records, under the Orbit home: the `terminals` table (session → pane), `wake/log.jsonl`
 (each waker run and its outcome), and a `message_wake` event in the receiving session's task.
 
-## Voice: answers read aloud, sessions switched by name
+## Voice: events said aloud, sessions switched by name
 
-On from the install; nothing to turn on. When a turn ends, the session in the pane the keyboard is in reads the start
-of its answer aloud (code, tables, links and paths left out; three sentences built in). Every other session says one
-line, the name to say to go there: "루미 위젯 세션이 답을 마쳤어요", "Aeris 통합의 AEO 프롬프트 최적화 세션이 …" when its
-workspace has several panes, "옆 칸의 … 세션이 …" for the other pane of the workspace you are in. One voice at a
-time; new input in a session stops what it was reading; `cosmos-orbit voice stop` stops everything,
-`cosmos-orbit voice off --global` turns it off (`ORBIT_VOICE=off` for one terminal). Korean answers use a Korean
+Nothing to turn on in Orbit: while Claude Code's `/voice` is on, Orbit says what happens, one line at a time; with
+`/voice` off, or never turned on, it says nothing. `/voice` is read when each event happens, as Claude Code reads it
+(the user's settings, a project's `.claude/settings.local.json` or `.claude/settings.json` over them, a managed
+policy's off over everything), so turning it on or off is heard from the next event in every session. When a turn
+ends, the session in the pane the keyboard is in says it is done and its conclusion ("끝났어요. …"), or, when the
+answer ends with a question to you, the question ("답을 기다려요. 어느 쪽으로 할까요?"); code, tables, links and paths
+are never read. Every other session says one line, with the name to say to go there: "루미 위젯 세션이 끝났어요",
+"루미 위젯 세션이 답을 기다려요. …", "Aeris 통합의 AEO 프롬프트 최적화 세션이 …" when its workspace has several panes,
+"옆 칸의 … 세션이 …" for the other pane of the workspace you are in. A session stopped by an error says so wherever you
+are looking ("루미 위젯 세션이 오류로 멈췄어요"). One voice at a time; new input in a session stops what it was reading;
+`cosmos-orbit voice stop` stops everything. `cosmos-orbit voice off --global` keeps Orbit quiet while `/voice` is on
+(`ORBIT_VOICE=off` for one terminal), `voice on --global` speaks without `/voice` (Codex alone), `voice reset
+--global` follows `/voice` again, and `voice status` shows which one decides (`mode_source`). Korean uses a Korean
 voice (Yuna first). A `claude -p` or `codex exec` run says nothing, and nothing is said from a turn Orbit sends back.
 
 A short prompt that only asks to move, typed or dictated (Claude Code's `/voice`, the Mac's dictation), moves the
