@@ -25,7 +25,9 @@ with controls.
    SessionStart and prompt hooks (at its start and once at its first prompt), with the command that takes it up, and
    a closed task that only reads alike is not suggested then; controls: a pane where nothing was cut off, a pane a
    session has run in since the boot, the user chose to start afresh (ORBIT_TAKE_UP=declined), a resumed session (at
-   its start and at its prompt), the suggestion still made in a pane with nothing cut off
+   its start and at its prompt), the suggestion still made in a pane with nothing cut off, a session already open
+   when this version was installed (it holds no pane; 2026-12-03: told at its next prompt) is not told and keeps the
+   suggestion
 ⑪ `cosmos-orbit here` (text, --json, --shell, exit 1 when none; controls: another pane, another host) and
    `shell-init` (zsh and bash parse it; --install writes one block, keeps the old file, --uninstall takes it out);
    the shell function in a real pty with a fake claude and codex: yes (y, or Enter) resumes the session in the folder
@@ -195,6 +197,17 @@ def check_here(base, started, moved):
         check('⑩ control: in a pane with nothing cut off, the closed task that reads alike is suggested',
               'CLOSED EARLIER HERE' in plain and HERE not in plain, plain[-400:])
         lifecycle.close(store, store.session_task('NEWC')['task_id'], at=later)
+        # Open before this version: OLDRUN started in PANE-T with nothing cut off there yet in Orbit's eyes (no hold);
+        # the row of the session the restart cut off there comes in after it, older than the boot.
+        hook('session-start', 'OLDRUN', 'PANE-T', cwd=sugg, source='startup')
+        hook('session-start', 'CUTT', 'PANE-T', cwd=other, source='startup')
+        at(store, 'CUTT', BOOT - 800)
+        early = context_of(hook('prompt', 'OLDRUN', 'PANE-T', cwd=sugg,
+                                prompt='Refactor the billing export module for the invoices again'))
+        check('⑩ control: a session already open when this version came (no hold): not told at its prompt, and the '
+              'closed task that reads alike is still suggested', HERE not in early and 'CLOSED EARLIER HERE' in early,
+              early[-500:])
+        lifecycle.close(store, store.session_task('OLDRUN')['task_id'], at=later)
         hook('session-start', 'NEWS', 'PANE-S', cwd=sugg, source='startup')
         cut = context_of(hook('prompt', 'NEWS', 'PANE-S', cwd=sugg,
                               prompt='Refactor the billing export module for the invoices again'))

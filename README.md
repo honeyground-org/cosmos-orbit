@@ -365,7 +365,8 @@ on stdin goes straight to the CLI, and `ORBIT_TAKE_UP=off` turns the question of
 prints the function to read first; `--install` keeps the old startup file beside it, `--uninstall` removes the block.
 Without the shell function, a new session started in such a pane is told the session the restart cut off there first
 in its brief (at its start and its first prompt), with the command that takes it up, in place of a closed task that
-only reads alike. Anything started in the pane since the restart means the pane moved on: it is not told again.
+only reads alike. Anything started in the pane since the restart means the pane moved on: it is not told again, and
+neither is a session that was already open when Orbit was updated.
 
 ## When the request changes
 
