@@ -78,6 +78,19 @@ def _voice_prompt(store, payload, host):
     except Exception as error:  # noqa: BLE001
         hook_log(store, 'voice switch skipped: ' + repr(error)[:200])
     try:
+        from . import codex_voice, voice
+        session = payload.get('session_id')
+
+        def answer(text):                               # asked aloud, answered aloud (unless Orbit's voice is off)
+            return voice.announce(store, text, session,
+                                  force=voice.effective(store, session, cwd=payload.get('cwd'))['setting'] != 'off')
+        said = codex_voice.on_prompt(store, payload, host, speak=answer)   # "코덱스 멈춰": Codex's voice conversation
+        if said:
+            said.pop('codex_voice', None)
+            return said
+    except Exception as error:  # noqa: BLE001
+        hook_log(store, 'codex voice skipped: ' + repr(error)[:200])
+    try:
         from . import go, voice
         session = payload.get('session_id')
         return go.on_prompt(store, payload, host, speak=lambda text: voice.announce(store, text, session))
