@@ -18,6 +18,10 @@ engine, a fake listening engine, a fake player and a fake say; nothing is said a
    are answered by Orbit (the off is still said); controls: "음성 파일 꺼내 줘" and a long prompt go on to the model
 ⑨ a Bluetooth lead-in: silence before a WAV line; an mp3 is played as it is
 ⑩ listening: a listening engine writes what was said; one that fails says so
+⑪ the voice is the reading engine's: --voice sets that engine's voice from its own list (any case; another is refused,
+   naming the list), status shows it, the real Stop hook reads with it, voice say --voice tries one for a line, ""
+   goes back to its own; voice voices lists them by number, voice try N… reads one line in each in order, --voice
+   takes the number; control: with say reading, --voice sets say's voice
 """
 import json
 import os
@@ -196,6 +200,71 @@ check('③ say says nothing', not [e for e in got if e['who'] == 'say'], got)
 check('③ the line files are cleaned up', not list((home / 'voice' / 'lines').glob('line.*')),
       list((home / 'voice' / 'lines').glob('*')))
 
+# ⑪ the voice is the reading engine's: --voice sets it there, from its own list when it has one
+before_say_voice = section().get('voice')
+
+
+def with_voices(section_):
+    section_['engines']['fake']['voices'] = ['V1', 'V3']
+update_settings(store, with_voices, 'voice')
+done = cli('--voice', 'v3')
+shown = json.loads(done.stdout) if done.returncode == 0 else {}
+check("⑪ --voice with an engine reading sets that engine's voice (its list, any case), not say's",
+      done.returncode == 0 and section()['engines']['fake'].get('voice') == 'V3'
+      and section().get('voice') == before_say_voice, (done.stdout + done.stderr, section()))
+check("⑪ status names the engine's voice and its list, not say's", shown.get('korean_voice') == 'V3 (fake)'
+      and shown.get('voice') == 'V3' and shown.get('voices') == ['V1', 'V3'], shown)
+reset()
+hook('stop', dict(STOP, session_id='e-v1'))
+got = events(2)
+check('⑪ the real Stop hook reads with it', [e['voice'] for e in got if e['who'] == 'tts'] == ['V3'], got)
+done = cli('--voice', 'Yuna')
+check('⑪ a voice not in its list is refused, naming the list, and nothing changes', done.returncode != 0
+      and 'V1, V3' in done.stdout + done.stderr and section()['engines']['fake'].get('voice') == 'V3',
+      done.stdout + done.stderr)
+reset()
+done = cli('say', '목소리 시험입니다.', '--voice', 'v1')
+got = events(2)
+check('⑪ voice say --voice tries another voice for one line and leaves the setting', done.returncode == 0
+      and json.loads(done.stdout).get('voice') == 'V1' and [e['voice'] for e in got if e['who'] == 'tts'] == ['V1']
+      and section()['engines']['fake'].get('voice') == 'V3', (done.stdout + done.stderr, got))
+done = cli('voices')
+check('⑪ voice voices lists the reading engine\'s voices by number, the one in use starred', done.returncode == 0
+      and ' 1  V1' in done.stdout and '*  2  V3' in done.stdout and 'voice try 3' in done.stdout,
+      done.stdout + done.stderr)
+reset()
+done = cli('try', '1 2')
+got = events(4)
+check('⑪ voice try 1 2 reads a line in each, in that order, and leaves the setting', done.returncode == 0
+      and [(e['voice'], e['text'][:2]) for e in got if e['who'] == 'tts'] == [('V1', '1번'), ('V3', '2번')]
+      and section()['engines']['fake'].get('voice') == 'V3', (done.stdout + done.stderr, got))
+done = cli('try', '9')
+check('⑪ voice try of a number it does not have is refused, listing them', done.returncode != 0
+      and '1 V1, 2 V3' in done.stdout + done.stderr, done.stdout + done.stderr)
+done = cli('--voice', '1')
+check('⑪ --voice takes its number too (1 = V1)', done.returncode == 0
+      and section()['engines']['fake'].get('voice') == 'V1', section())
+done = cli('--voice', '')
+check('⑪ "" removes the voice it was given, the engine\'s other keys kept', done.returncode == 0
+      and 'voice' not in section()['engines']['fake'] and section()['engines']['fake'].get('speak'), section())
+
+
+def reading(name):
+    def apply(section_):
+        section_['tts'] = name
+    update_settings(store, apply, 'voice')
+reading('supertonic')                                  # a listed engine: its voice is set beside its listing
+done = cli('--voice', 'f3')
+check('⑪ a listed engine (supertonic): --voice f3 is kept as F3 beside it, its listing untouched', done.returncode == 0
+      and section()['engines'].get('supertonic') == {'voice': 'F3'}
+      and voice_engines.catalog(store)['supertonic']['voice'] == 'F3'
+      and voice_engines.ENGINES['supertonic']['voice'] == 'F1', (done.stdout + done.stderr, section()))
+done = cli('--voice', '')
+check('⑪ and "" goes back to its own voice (F1), leaving nothing behind', done.returncode == 0
+      and 'supertonic' not in section()['engines'] and voice_engines.catalog(store)['supertonic']['voice'] == 'F1',
+      section())
+reading('fake')
+
 # ④ never silence
 reset()
 hook('stop', dict(STOP, session_id='e-2'), FAKE_TTS_FAIL='1')
@@ -233,6 +302,12 @@ cli('use', 'fake')
 done = cli('remove', 'fake')
 check('⑥ remove deletes the folder and say speaks again', done.returncode == 0 and not where.exists()
       and section().get('tts') is None and json.loads(done.stdout)['now'] == {'tts': 'say'}, done.stdout + done.stderr)
+done = cli('--voice', 'Flo')
+check("⑪ control: with say reading, --voice sets say's voice", done.returncode == 0 and section().get('voice') == 'Flo'
+      and json.loads(done.stdout).get('voice') == 'Flo' and 'say_if_it_fails' not in json.loads(done.stdout),
+      done.stdout + done.stderr)
+cli('--voice', '')
+check('⑪ control: and "" removes it', section().get('voice') is None, section())
 done = cli('remove', 'say')
 check('⑥ say cannot be removed', done.returncode != 0 and 'built in' in done.stdout + done.stderr)
 done = cli('use', 'nothing-like-it')
@@ -311,6 +386,29 @@ try:
 except RuntimeError as error:
     failed = 'fake-stt failed' in str(error)
 check('⑩ control: one that fails says so', failed)
+FAKE_STT_JSON = script(WORK / 'fake-stt-json', '''
+import json, os, sys
+audio, out = sys.argv[1:3]
+said, chance = os.environ.get('FAKE_STT_SAID', '감사합니다.'), float(os.environ.get('FAKE_STT_PROB', '0.18'))
+words = [{'word': ' ' + w, 'probability': chance} for w in said.split()]
+json.dump({'text': ' ' + said, 'segments': [{'text': ' ' + said, 'no_speech_prob': 0.0, 'words': words}]},
+          open(os.path.join(out, os.path.splitext(os.path.basename(audio))[0] + '.json'), 'w'), ensure_ascii=False)
+''')
+run_json = {'name': 'fake-json', 'argv': [FAKE_STT_JSON, '{audio}', '{out}'], 'env': {}}
+details = {}
+heard_text = voice_engines.transcribe(run_json, WORK / 'noise.wav', True, WORK / 'stt3', details=details)
+check('⑩ every word below the floor (a noise written as "감사합니다." at 0.18): nothing heard, what it wrote noted',
+      heard_text == '' and details.get('dropped') == '감사합니다.', (heard_text, details))
+details = {}
+heard_text = voice_engines.transcribe(dict(run_json, env={'FAKE_STT_PROB': '1.0'}), WORK / 'said.wav', True,
+                                      WORK / 'stt4', details=details)
+check('⑩ control: the same words said (1.00) are kept', heard_text == '감사합니다.' and not details, (heard_text, details))
+heard_text = voice_engines.transcribe(dict(run_json, env={'FAKE_STT_SAID': '루미 위젯으로 옮겨줘.', 'FAKE_STT_PROB': '0.9'}),
+                                      WORK / 'move.wav', True, WORK / 'stt5')
+check('⑩ control: a short command said is kept', heard_text == '루미 위젯으로 옮겨줘.', heard_text)
+check('⑩ whisper writes JSON with word probabilities',
+      '--word-timestamps' in voice_engines.ENGINES['whisper']['transcribe']
+      and 'json' in voice_engines.ENGINES['whisper']['transcribe'])
 
 # the real round trip, when a home with them installed is named
 REAL = os.environ.get('ORBIT_VOICE_REAL_HOME')
@@ -330,6 +428,28 @@ if REAL:
         alike = difflib.SequenceMatcher(None, back, sentence).ratio()
         check('real: supertonic says it (%.1f s) and whisper writes it back (%.1f s), %.0f%% alike: %s'
               % (spoke, time.time() - started, alike * 100, back), alike >= 0.85, back)
+        import random
+        noise = WORK / 'real' / 'pink.wav'
+        rows, total, frames = [0.0] * 8, 0.0, bytearray()
+        random.seed(7)
+        for i in range(16000 * 6):                     # pink noise (Voss): a room, no words
+            k = (i & -i).bit_length() % 8 if i else 0
+            total -= rows[k]
+            rows[k] = random.uniform(-1, 1)
+            total += rows[k]
+            frames += int(max(-1.0, min(1.0, total / 8)) * 650).to_bytes(2, 'little', signed=True)
+        with wave.open(str(noise), 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(bytes(frames))
+        details = {}
+        back = voice_engines.transcribe(listen, noise, True, WORK / 'real', details=details)
+        check('real: 6 s of pink noise is not written as words (dropped: %r)' % details.get('dropped'), back == '',
+              (back, details))
+        thanks = voice_engines.render(speak, '감사합니다.', True, WORK / 'real')
+        back = voice_engines.transcribe(listen, thanks, True, WORK / 'real')
+        check('real: control: "감사합니다." said is kept: %s' % back, '감사합니다' in back, back)
     else:
         check('real: supertonic and whisper chosen in ORBIT_VOICE_REAL_HOME', False, (speak, listen))
 

@@ -654,19 +654,25 @@ def control(text):
     return VERBS[match.group('verb').lower()] if match else None
 
 
-def on_prompt(store, payload):
+def on_prompt(store, payload, speak=None):
     """The prompt hook's part (the user, 2026-12-03: "이 기능도 온오프를 자유롭게 할 수 있어야 해"): "올빗 음성 꺼/켜/자동"
     sets Orbit's voice for every session (as `cosmos-orbit voice off|on|auto --global` does), says so, and the prompt
-    goes no further. None for any other prompt."""
+    goes no further. None for any other prompt. speak: what says the answer (listen.py), else announce()."""
+    how = listen_control(payload.get('prompt'))
+    if how:
+        return on_listen_prompt(store, payload, how, speak)
+    conversation = converse_control(payload.get('prompt'))
+    if conversation:
+        return on_converse_prompt(store, payload, conversation, speak)
     claude = claude_control(payload.get('prompt'))
     if claude:
-        return on_claude_prompt(store, payload, claude)
+        return on_claude_prompt(store, payload, claude, speak)
     want = control(payload.get('prompt'))
     if not want:
         return None
     session = payload.get('session_id')
     configure(store, 'global', mode=want)
-    announce(store, SAID_ON_CHANGE[want], session, force=True)
+    (speak or (lambda text: announce(store, text, session, force=True)))(SAID_ON_CHANGE[want])
     state = effective(store, session, cwd=payload.get('cwd'))
     return {'decision': 'block', 'reason': 'Orbit: voice %s for every session; here it is now %s (%s).'
             % (want, state['mode'], state['mode_source'])}
@@ -794,7 +800,7 @@ def said_for_claude(result, english=False):
     return line
 
 
-def on_claude_prompt(store, payload, want):
+def on_claude_prompt(store, payload, want, speak=None):
     """"보이스 탭으로" and the like (claude_control): Claude Code's /voice set as asked, the change said (unless Orbit's
     own voice was turned off: then nothing is said), and the prompt goes no further."""
     session = payload.get('session_id')
@@ -806,7 +812,7 @@ def on_claude_prompt(store, payload, want):
     english = not HANGUL.search(str(payload.get('prompt') or ''))
     line = said_for_claude(result, english)
     if effective(store, session, cwd=cwd)['setting'] != 'off':
-        announce(store, line, session, force=True)
+        (speak or (lambda text: announce(store, text, session, force=True)))(line)
     here = result['here']
     reason = ("Orbit: Claude Code's /voice is now %s in %s (voice.mode, voiceEnabled; every other key kept); every "
               "running Claude Code takes it at the next key press." % (
@@ -820,6 +826,101 @@ def on_claude_prompt(store, payload, want):
     return {'decision': 'block', 'reason': reason + ' ' + line}
 
 
+LISTEN_CONTROL = re.compile(
+    r'^\s*(?:음+[,.]?\s*)?(?:(?:올빗|orbit)\s*(?:의\s*)?)?(?:듣기|받아쓰기|listen(?:ing)?)\s*[,.]?\s*'
+    r'(?:(?:모드|방식|mode)\s*)?(?:를|을|은|는)?\s*(?P<how>홀드|hold|리슨|listen|탭|tap|지속\s*대화|대화|지속|연속|continuous)\s*'
+    r'(?:(?:모드|방식|mode)\s*)?(?:으로|로)?\s*'
+    r'(?:(?:바꿔|바꾸어|바꿔서|변경해|전환해|설정해|해|돌려)\s*)?(?:줘요|줘|주세요|줄래|요)?\s*[.!?。]*\s*$', re.I)
+LISTEN_HOWS = {'홀드': 'hold', 'hold': 'hold', '리슨': 'listen', 'listen': 'listen', '탭': 'listen', 'tap': 'listen',
+               '대화': 'continuous', '지속': 'continuous', '연속': 'continuous', 'continuous': 'continuous'}
+SAID_ON_LISTEN = {'hold': '올빗 듣기를 홀드로 바꿨어요. 단축키를 누르고 있는 동안만 들어요.',
+                  'listen': '올빗 듣기를 리슨으로 바꿨어요. 한 번 누르면 말이 끝날 때까지 듣고 알아서 멈춰요.',
+                  'continuous': '올빗 듣기를 대화 모드로 바꿨어요. 한 번 누르면 끌 때까지 계속 들어요.'}
+CONVERSE = re.compile(
+    r'^\s*(?:음+[,.]?\s*)?(?:(?:올빗|orbit)\s*(?:의\s*)?)?(?:(?P<what>(?:지속\s*)?대화\s*모드|듣기|conversation(?:\s*mode)?|'
+    r'listening)\s*(?:를|을|은|는)?\s*(?P<verb>켜라|켜|켜기|시작해|시작|꺼라|꺼|끄기|끄|끝내|끝|종료|그만|멈춰|on|off|start|stop)'
+    r'|(?P<enough>그만\s*들어|듣기\s*그만|그만\s*듣기|stop\s*listening))\s*(?:도\s*돼)?\s*(?:해\s*)?'
+    r'(?:줘요|줘|주세요|요)?\s*[.!?。]*\s*$', re.I)
+STARTS = ('켜라', '켜', '켜기', '시작해', '시작', 'on', 'start')
+
+
+def converse_control(text):
+    """'start' or 'stop' for a prompt (or words heard) that only starts or ends Orbit's continuous listening ("올빗
+    대화 모드 켜", "대화 모드 꺼", "그만 들어"), else None ("대화 모드 컴포넌트 만들어 줘", "듣기 평가 문제 만들어 줘")."""
+    match = CONVERSE.match(str(text or ''))
+    if not match:
+        return None
+    if match.group('enough'):
+        return 'stop'
+    return 'start' if match.group('verb').lower() in STARTS else 'stop'
+
+
+def on_converse_prompt(store, payload, want, speak=None, starter=None):
+    """"올빗 대화 모드 켜": continuous listening started away from the session; "대화 모드 꺼", "그만 들어": every
+    listening asked to end. The prompt goes no further."""
+    from . import listen
+    session = payload.get('session_id')
+    say = speak or (lambda text: announce(store, text, session, force=True))
+    if want == 'start':
+        pid = (starter or listen.start_detached)(store.home, 'continuous')
+        line = '대화 모드를 켤게요.' if pid else '대화 모드는 이미 켜져 있어요.'
+        reason = ('Orbit: continuous listening started (pid %s); say "그만 들어" or press the shortcut to end it.' % pid
+                  if pid else 'Orbit: continuous listening is already on.')
+        if not pid:
+            say(line)                                    # a started one says so itself when its microphone opens
+    else:
+        asked = listen.stop_all(store.home)
+        line = '대화 모드를 끌게요.' if asked else '지금 듣고 있지 않아요.'
+        reason = 'Orbit: %d listening(s) asked to end.' % asked
+        if not asked:
+            say(line)
+    return {'decision': 'block', 'reason': reason + ' ' + line}
+
+
+def speaking(home):
+    """Whether one of Orbit's speakers is alive now (its pid file, spawn()): continuous listening drops what it hears
+    meanwhile."""
+    for path in (Path(home) / 'voice').glob('*.pid'):
+        try:
+            os.kill(int(path.read_text()), 0)
+            return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def listen_control(text):
+    """'hold' or 'listen' for a prompt that only asks how Orbit's own listening works ("올빗 듣기 홀드로", "듣기 방식
+    리슨으로 바꿔 줘", "listen hold"), else None: "듣기 평가 문제 만들어 줘" goes on to the model. Claude Code's own
+    /voice hold/tap is claude_control ("보이스 홀드로")."""
+    match = LISTEN_CONTROL.match(str(text or ''))
+    return LISTEN_HOWS[match.group('how').lower()] if match else None
+
+
+def set_listen(store, how):
+    """How the shortcut listens, for every session from its next press (listen.py reads it at each press)."""
+    from .continuity import settings_path, update_settings
+    if how not in ('hold', 'listen', 'continuous'):
+        raise ValueError('How to listen is hold, listen or continuous')
+    before = []
+
+    def apply(section):
+        before.append(section.get('listen'))
+        section['listen'] = how
+    update_settings(store, apply, SECTION)
+    return {'listen': how, 'was': before[0] if before else None, 'settings_file': str(settings_path(store))}
+
+
+def on_listen_prompt(store, payload, how, speak=None):
+    """"올빗 듣기 홀드로" and the like (listen_control): set for every session, said, and the prompt goes no further."""
+    session = payload.get('session_id')
+    result = set_listen(store, how)
+    if effective(store, session, cwd=payload.get('cwd'))['setting'] != 'off':
+        (speak or (lambda text: announce(store, text, session, force=True)))(SAID_ON_LISTEN[how])
+    return {'decision': 'block', 'reason': "Orbit: its own listening is now %s for every session (%s), from the "
+            "shortcut's next press. %s" % (how, result['settings_file'], SAID_ON_LISTEN[how])}
+
+
 def configure(store, scope, session=None, mode=None, voice=None, sentences=None, reset=False):
     """\`cosmos-orbit voice on|off|reset\` at one scope; --voice and --sentences are global."""
     changed = {'scope': scope}
@@ -831,8 +932,14 @@ def configure(store, scope, session=None, mode=None, voice=None, sentences=None,
         if sentences_value(sentences) is None:
             raise ValueError('--sentences takes a number from 1 to 20')
         changed['sentences'] = sentences_value(sentences)
+    reader = None
     if voice is not None:
         changed['voice'] = str(voice).strip()
+        from .voice_engines import speaker, voice_named
+        reader = speaker(store)                        # an engine reads now: the voice is that engine's, from its list
+        if reader:
+            changed['voice'] = voice_named(reader[0], reader[1], changed['voice'])
+            changed['voice_of'] = reader[0]
     if scope == 'session' and ('mode' in changed or reset):
         if not session:
             raise ValueError('No session here; add --global, or --session ID')
@@ -849,7 +956,22 @@ def configure(store, scope, session=None, mode=None, voice=None, sentences=None,
                 for key in ('mode', 'voice', 'sentences'):
                     section.pop(key, None)
             for key, value in globals_.items():
-                if key == 'voice' and not value:
+                if key == 'voice' and reader:
+                    engines = section.get('engines') if isinstance(section.get('engines'), dict) else {}
+                    entry = engines.get(reader[0]) if isinstance(engines.get(reader[0]), dict) else {}
+                    if value:
+                        entry['voice'] = value
+                    else:
+                        entry.pop('voice', None)        # back to the engine's own default
+                    if entry:
+                        engines[reader[0]] = entry
+                    else:
+                        engines.pop(reader[0], None)
+                    if engines:
+                        section['engines'] = engines
+                    else:
+                        section.pop('engines', None)
+                elif key == 'voice' and not value:
                     section.pop('voice', None)
                 else:
                     section[key] = value
@@ -868,11 +990,86 @@ def view(store, session=None, how=None, changed=None):
         result['microphone'] = audio.device('input')
     if result['engine']:
         result['korean_voice'] = pick(result['engine'], True, result['voice'])
-    else:
+    tts = _tts(store)
+    if tts:                                            # an engine reads: its voice is the one heard; say only if it fails
+        if result.get('korean_voice'):
+            result['say_if_it_fails'] = result['korean_voice']
+        result['voice'] = tts.get('voice') or None
+        result['korean_voice'] = '%s (%s)' % (tts.get('voice') or 'its default voice', tts['name'])
+        if tts.get('voices'):
+            result['voices'] = tts['voices']
+    elif not result['engine']:
         result['note'] = 'No speech engine found (macOS say, espeak-ng or espeak): nothing is read aloud.'
     if changed:
         result['changed'] = changed
     return result
+
+
+TRY_LINE = '%d번 목소리예요. 루미 위젯 세션이 답을 기다려요. 92번 PR을 머지할까요?'
+
+
+def voice_list(store):
+    """`cosmos-orbit voice voices`: the voices of the engine that reads now, numbered, the one in use marked."""
+    tts = _tts(store)
+    if tts:
+        listed = tts.get('voices') or ([tts['voice']] if tts.get('voice') else [])
+        engine_name, current = tts['name'], tts.get('voice')
+    else:
+        path = engine()
+        listed = [name.split(' (')[0] for name, locale in voices(path or '') if locale.lower().startswith('ko')]
+        engine_name = 'say'
+        chosen = pick(path, True, effective(store)['voice']) if path else None
+        current = (chosen or '').split(' (')[0] or None
+    rows = [{'number': n, 'voice': name, 'current': name == current} for n, name in enumerate(listed, 1)]
+    if tts and tts['name'] == 'supertonic':
+        for row in rows:
+            row['kind'] = 'female' if row['voice'].startswith('F') else 'male' if row['voice'].startswith('M') else None
+    return {'engine': engine_name, 'voice': current, 'voices': rows,
+            'try': 'cosmos-orbit voice try 3 (or "2 7"; none: all of them in turn)',
+            'choose': 'cosmos-orbit voice --voice 3 --global'}
+
+
+def voice_text(listing):
+    """`voice voices` for a person: one voice a line, the one in use starred."""
+    kinds = {'female': '여성', 'male': '남성'}
+    lines = ['%s 목소리 (지금: %s)' % (listing['engine'], listing['voice'] or '기본')]
+    for row in listing['voices']:
+        lines.append(' %s %2d  %-4s %s' % ('*' if row['current'] else ' ', row['number'], row['voice'],
+                                          kinds.get(row.get('kind'), '')))
+    lines.append('들어 보기: cosmos-orbit voice try 3   (여러 개: "2 7", 전부: 숫자 없이)')
+    lines.append('고르기:    cosmos-orbit voice --voice 3 --global')
+    return '\n'.join(line.rstrip() for line in lines)
+
+
+def try_voices(store, picks=None, text=None, wait=60.0):
+    """`cosmos-orbit voice try [N|NAME …]`: one line in each voice asked for (none: every voice), one after another."""
+    listing = voice_list(store)
+    rows = listing['voices']
+    wanted = [p for p in re.split(r'[\s,]+', str(picks or '').strip()) if p]
+    chosen = []
+    for one in wanted or [str(row['number']) for row in rows]:
+        row = next((r for r in rows if str(r['number']) == one or r['voice'].lower() == one.lower()), None)
+        if not row:
+            raise ValueError('%s has no voice %s; its voices: %s' % (listing['engine'], one, ', '.join(
+                '%d %s' % (r['number'], r['voice']) for r in rows)))
+        chosen.append(row)
+    played = []
+    for row in chosen:
+        line = text or TRY_LINE % row['number']
+        pid = say_now(store, line, row['voice'])['pid']
+        deadline = time.time() + wait
+        while time.time() < deadline:                  # one at a time, in the order asked
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0]:     # our own speaker: reaped once it is done
+                    break
+            except ChildProcessError:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    break
+            time.sleep(0.1)
+        played.append({'number': row['number'], 'voice': row['voice'], 'said': line})
+    return {'engine': listing['engine'], 'played': played, 'choose': listing['choose']}
 
 
 def say_now(store, text, voice=None):
@@ -882,11 +1079,16 @@ def say_now(store, text, voice=None):
     if not path and not tts:
         raise ValueError('No speech engine found (macOS say, espeak-ng or espeak; or cosmos-orbit voice install NAME)')
     korean = bool(HANGUL.search(text))
-    wanted = voice or effective(store)['voice']
+    if tts and voice:                                  # this line only, in another of the engine's voices
+        from .voice_engines import catalog, voice_named
+        named = voice_named(tts['name'], catalog(store).get(tts['name']) or {}, voice)
+        tts = dict(tts, voice=named, voice_other=named)
+    wanted = (None if tts else voice) or effective(store)['voice']
+    heard = (tts.get('voice') if korean else tts.get('voice_other')) if tts else None
     return {'pid': spawn(store.home, {'session': 'cli', 'text': text, 'engine': path, 'korean': korean,
                                       'voice': wanted, 'tts': tts}),
-            'tts': (tts or {}).get('name') or 'say', 'voice': pick(path, korean, wanted) if path else None,
-            'engine': path}
+            'tts': (tts or {}).get('name') or 'say',
+            'voice': (heard or None) if tts else (pick(path, korean, wanted) if path else None), 'engine': path}
 
 
 if __name__ == '__main__':

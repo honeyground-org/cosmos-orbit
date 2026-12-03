@@ -1,0 +1,463 @@
+#!/usr/bin/env python3
+"""Orbit's own listening (listen.py) and the shortcut that calls it (hotkey.py). Model-free, microphone-free: a fake
+sound source (levels made of numbers), a fake engine, a fake cmux (its tree, each pane's screen, the keys typed) and
+controls; no real pane is typed into and nothing is said aloud. ORBIT_LISTEN_REAL=1 adds the real shortcut: a login
+item style process registers ctrl+option+cmd+F19, System Events presses it, and the listening it starts is seen.
+
+① when a listening ends: listen — the words, then QUIET_END of quiet; words from the first moment still heard; nothing
+   heard in START_WAIT; hold — the release, and a tap shorter than HOLD_TAP listens on as listen does; the cap
+② the shortcut's press and release (Trigger): hold starts on the press and stops on the release; listen starts on the
+   press, the release does nothing, a second press while it records stops it; a press after it ended starts a new
+   one; the stop is the file the listening reads (stop_file), and a listening started by the CLI stops on it
+③ what was heard, done: a move moves (nothing typed); "올빗 듣기 홀드로" sets hold for every session (nothing typed);
+   "코덱스 멈춰" goes to codex_voice; anything else is typed into the keyboard's pane and sent when it runs Claude Code
+   or Codex; controls: a shell pane is not typed into (the words go to the clipboard), a draft refuses the keys
+   (clipboard), no cmux (clipboard)
+④ nothing heard is not written down at all (the engine is not called); what Whisper writes for a short noise
+   ("시청해 주셔서 감사합니다") is dropped; no engine chosen: said, nothing recorded
+⑤ how the listening ends, said: listen_control phrases; controls: "듣기 평가 문제 만들어 줘", "보이스 홀드로" (Claude's)
+⑥ the shortcut's keys: ctrl+shift+space and the like; controls: a bare letter or space, an unknown key
+⑦ through the real prompt hook: "올빗 듣기 홀드로" is answered by Orbit (blocked) and set; control: work goes on
+"""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
+for name in ('ORBIT', 'COSMOS_ORBIT', 'CLAUDE_CODE_SESSION_ID', 'CODEX_THREAD_ID', 'TMUX', 'TMUX_PANE',
+             'CMUX_SURFACE_ID', 'CMUX_PANEL_ID', 'CMUX_WORKSPACE_ID', 'CMUX_BUNDLED_CLI_PATH', 'CLAUDE_PROJECT_DIR',
+             'CMUX_SOCKET_CAPABILITY', 'CMUX_SOCKET_PATH'):
+    os.environ.pop(name, None)
+os.environ['ORBIT_VOICE'] = 'off'                   # nothing said aloud from this run
+os.environ['ORBIT_LISTEN_CUES'] = 'off'
+
+from harness import hotkey, listen, voice  # noqa: E402
+from harness.store import Store  # noqa: E402
+
+FAILED = []
+
+
+def check(label, ok, detail=''):
+    print(('PASS ' if ok else 'FAIL ') + label + ('' if ok else '  ' + str(detail)[:500]))
+    if not ok:
+        FAILED.append(label)
+
+
+WORK = Path(tempfile.mkdtemp(prefix='orbit-listen-'))
+FAKE = WORK / 'cmux'
+FAKE.write_text('''#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+with open(os.environ['FAKE_CMUX_LOG'], 'a') as log:
+    log.write(json.dumps(args) + '\\n')
+if 'tree' in args:
+    print(open(os.environ['FAKE_CMUX_TREE']).read())
+    sys.exit(0)
+if 'read-screen' in args:
+    screens = json.load(open(os.environ['FAKE_CMUX_SCREENS']))
+    print(screens.get(args[args.index('--surface') + 1], ''))
+    sys.exit(0)
+sys.exit(0)
+''')
+FAKE.chmod(0o755)
+TREE, SCREENS, LOG = WORK / 'tree.json', WORK / 'screens.json', WORK / 'cmux.log'
+os.environ.update(FAKE_CMUX_TREE=str(TREE), FAKE_CMUX_SCREENS=str(SCREENS), FAKE_CMUX_LOG=str(LOG))
+CLAUDE = '✻ Welcome to Claude Code\n\n> \n  ⏵⏵ bypass permissions on · ? for shortcuts'
+CODEX = '>_ OpenAI Codex (v0.172.0)\n\n> Ask Codex to do anything\n  ← for agents · ? for shortcuts'
+LISTENING = CODEX.replace('? for shortcuts', '● listening · /voice mute · /voice stop')
+SHELL = 'Last login: Thu Dec  3 15:00\nsean@mac ~ % '
+
+
+def surface(sid, title):
+    return {'id': sid, 'type': 'terminal', 'title': title}
+
+
+SPACES = [{'id': 'WA', 'index': 0, 'title': '브레인', 'panes': [{'id': 'PA', 'surfaces': [surface('A1', '세션 목록')]}]},
+          {'id': 'WB', 'index': 1, 'title': '루미 위젯', 'panes': [{'id': 'PB', 'surfaces': [surface('B1', '위젯')]}]},
+          {'id': 'WC', 'index': 2, 'title': '서버 셸', 'panes': [{'id': 'PC', 'surfaces': [surface('C1', 'zsh')]}]}]
+
+
+def world(active='A1', **screens):
+    owner = next(w['id'] for w in SPACES for p in w['panes'] for s in p['surfaces'] if s['id'] == active)
+    TREE.write_text(json.dumps({'active': {'surface_id': active, 'workspace_id': owner, 'window_id': 'W1'},
+                                'windows': [{'id': 'W1', 'index': 0, 'current': True, 'workspaces': SPACES}]},
+                               ensure_ascii=False))
+    SCREENS.write_text(json.dumps(dict({'A1': CLAUDE, 'B1': CODEX, 'C1': SHELL}, **screens), ensure_ascii=False))
+    if LOG.exists():
+        LOG.unlink()
+
+
+def cmux_calls():
+    return [json.loads(line) for line in LOG.read_text().splitlines()] if LOG.exists() else []
+
+
+ENV = dict(os.environ, CMUX_BUNDLED_CLI_PATH=str(FAKE))
+home = WORK / 'home'
+store = Store(home)
+
+
+# ① when a listening ends -------------------------------------------------------------------------------------------
+def tone(level, seconds):
+    """Chunks of STEP seconds at one loudness (a square wave of that amplitude has that RMS)."""
+    import array
+    n = int(listen.RATE * listen.STEP)
+    chunk = array.array('h', [level if i % 2 else -level for i in range(n)]).tobytes()
+    return [chunk] * int(round(seconds / listen.STEP))
+
+
+ROOM, VOICE = 120, 3000
+pcm, why, ear = listen.record('listen', iter(tone(ROOM, 0.5) + tone(VOICE, 1.0) + tone(ROOM, 5)))
+check('① listen: the words, then %.1f s of quiet ends it' % listen.QUIET_END,
+      why == 'quiet' and ear.heard and abs(ear.seconds - (1.5 + listen.QUIET_END)) < 0.11, (why, ear.seconds))
+pcm, why, ear = listen.record('listen', iter(tone(VOICE, 1.0) + tone(ROOM, 5)))
+check('① listen: words from the very first moment are still told from the room', why == 'quiet' and ear.heard,
+      (why, ear.voice))
+pcm, why, ear = listen.record('listen', iter(tone(ROOM, 20)))
+check('① listen: nothing heard in %d s ends it, heard false' % listen.START_WAIT,
+      why == 'nothing' and not ear.heard and abs(ear.seconds - listen.START_WAIT) < 0.11, (why, ear.seconds))
+pcm, why, ear = listen.record('listen', iter(tone(ROOM, 0.5) + tone(VOICE, 0.1) + tone(ROOM, 10)))
+check('① control: a click shorter than %.1f s is not words' % listen.MIN_VOICE, why == 'nothing' and not ear.heard,
+      (why, ear.voice))
+ticks = [0]
+
+
+def after(seconds):
+    def stopped():
+        ticks[0] += 1
+        return ticks[0] * listen.STEP >= seconds
+    ticks[0] = 0
+    return stopped
+
+
+pcm, why, ear = listen.record('hold', iter(tone(VOICE, 1.0) + tone(ROOM, 3.0) + tone(VOICE, 1)), after(4.5))
+check('① hold: a quiet moment does not end it; letting go does', why == 'let go' and abs(ear.seconds - 4.5) < 0.11,
+      (why, ear.seconds))
+pcm, why, ear = listen.record('hold', iter(tone(ROOM, 0.2) + tone(VOICE, 1.0) + tone(ROOM, 5)), after(0.2))
+check('① hold: a tap shorter than %.1f s listens on until the words end' % listen.HOLD_TAP,
+      why == 'quiet' and ear.how == 'listen' and ear.heard, (why, ear.how))
+pcm, why, ear = listen.record('listen', iter(tone(VOICE, 0.5) + tone(VOICE, 5)), after(1.0))
+check('① listen: a second press ends it at once', why == 'pressed again' and abs(ear.seconds - 1.0) < 0.11,
+      (why, ear.seconds))
+saved = listen.MAX_SECONDS
+listen.MAX_SECONDS = 2.0
+pcm, why, ear = listen.record('hold', iter(tone(VOICE, 10)))
+listen.MAX_SECONDS = saved
+check('① the cap ends a hold whose release never came', why == 'limit', why)
+
+# ② the shortcut's press and release ------------------------------------------------------------------------------
+events = []
+live = set()
+
+
+def fake_trigger(how):
+    def start(h):
+        pid = 1000 + len(events)
+        live.add(pid)
+        events.append(('start', h, pid))
+        return pid
+
+    def stop(pid):
+        events.append(('stop', pid))
+        live.discard(pid)
+    return hotkey.Trigger(start, stop, lambda pid: pid in live, lambda: how)
+
+
+del events[:]
+t = fake_trigger('hold')
+seen = [t.pressed(), t.pressed(), t.released()]
+check('② hold: the press starts it, a repeat while held starts nothing, the release stops it',
+      seen == ['started', 'busy', 'stopped'] and events == [('start', 'hold', 1000), ('stop', 1000)], (seen, events))
+del events[:]
+live.clear()
+t = fake_trigger('listen')
+seen = [t.pressed(), t.released(), t.pressed()]
+check('② listen: the press starts it, the release does nothing, a second press stops it',
+      seen == ['started', None, 'stopped'] and events == [('start', 'listen', 1000), ('stop', 1000)], (seen, events))
+del events[:]
+live.clear()
+t = fake_trigger('listen')
+t.pressed()
+live.clear()                                         # it ended by itself (the words ended)
+seen = [t.pressed()]
+check('② a press after it ended starts a new one', seen == ['started'] and [e[0] for e in events] == ['start', 'start'],
+      events)
+real = hotkey.trigger_for(home, ['true'], {}, WORK / 'hotkey-test.log')
+real._stop(4242)
+check('② the stop is the file the listening reads', listen.stop_file(home, 4242).read_text() == 'let go'
+      and listen.stop_file(home, 4242).parent == home / 'voice')
+listen.stop_file(home, 4242).unlink()
+check('② control: "recording" is false for a pid that is not recording', not real._recording(4242))
+
+
+def stop_after(seconds):
+    """A source that leaves this process's stop file after some seconds of sound, as the shortcut's release does."""
+    chunks = tone(VOICE, 10)
+    for index, chunk in enumerate(chunks):
+        if index == int(seconds / listen.STEP):
+            listen.stop_file(home).write_text('let go')
+        yield chunk
+
+
+heard_files = []
+
+
+def transcriber_says(text):
+    def write_down(path):
+        heard_files.append(Path(path))
+        check('④ the engine reads a 16 kHz mono WAV', Path(path).suffix == '.wav' and Path(path).exists())
+        return text
+    return write_down
+
+
+said, typed, copied = [], [], []
+
+
+def go_listen(text, how='hold', source=None, stopped=None, typer=None, transcriber=None, active='A1', **screens):
+    world(active, **screens)
+    del said[:], typed[:], copied[:]
+    return listen.turn(store, how, ENV, source=source or iter(tone(VOICE, 1.0) + tone(ROOM, 3)),
+                       stopped=stopped or after(1.5), transcriber=transcriber or transcriber_says(text),
+                       speak=said.append, typer=typer or (lambda target, steps: typed.append((target['target'], steps))),
+                       copy=lambda words: copied.append(words) or True,
+                       spawn=lambda target, steps: typed.append((target['target'], steps)) or 1)
+
+
+out = listen.turn(store, 'hold', ENV, source=stop_after(1.0), transcriber=transcriber_says('테스트 돌려 줘'),
+                  speak=said.append, typer=lambda target, steps: typed.append((target['target'], steps)),
+                  copy=copied.append)
+check('② a listening started without the shortcut stops on its stop file too (and removes it)',
+      out.get('ended') == 'let go' and not listen.stop_file(home).exists()
+      and not listen.recording_file(home).exists(), out)
+
+# ③ what was heard, done ------------------------------------------------------------------------------------------
+out = go_listen('루미 위젯으로 옮겨 줘')
+calls = cmux_calls()
+check('③ a move moves (cmux select-workspace WB) and types nothing',
+      out['did'] == 'move' and any('select-workspace' in c and 'WB' in c for c in calls) and not typed, (out, calls))
+out = go_listen('올빗 듣기 홀드로')
+check('③ "올빗 듣기 홀드로" sets hold for every session, says so, types nothing',
+      out['did'] == 'switch' and listen.how_now(store) == 'hold' and '홀드' in out['reason'] and not typed, out)
+voice.set_listen(store, 'listen')
+out = go_listen('코덱스 멈춰', B1=LISTENING)
+check('③ "코덱스 멈춰" goes to the Codex voice switch (/voice mute into B1)',
+      out['did'] == 'codex' and typed and typed[0][0] == 'B1' and ('text', '/voice mute') in typed[0][1], (out, typed))
+out = go_listen('테스트 돌려 줘')
+check('③ anything else is typed into the Claude Code pane the keyboard is in, then Enter; said "보냈어요"',
+      out['did'] == 'sent' and typed == [('A1', [('text', '테스트 돌려 줘'), ('key', 'enter')])] and said == ['보냈어요.'],
+      (out, typed, said))
+out = go_listen('README 고쳐 줘', active='B1')
+check('③ …and into a Codex pane the same way', out['did'] == 'sent' and typed and typed[0][0] == 'B1', (out, typed))
+out = go_listen('ls -la 해 줘', active='C1')
+check('③ control: a shell pane is not typed into; the words go to the clipboard and that is said',
+      out['did'] == 'kept' and not typed and copied == ['ls -la 해 줘'] and '클립보드' in ' '.join(said), (out, typed))
+
+
+def refuse(target, steps):
+    raise RuntimeError('typing failed (cmux exit 1: Error: the agent prompt holds a draft)')
+
+
+out = go_listen('테스트 돌려 줘', typer=refuse)
+check("③ control: a pane holding the user's draft refuses the keys; the words go to the clipboard",
+      out['did'] == 'kept' and copied == ['테스트 돌려 줘'] and '쓰던 글' in ' '.join(said), (out, said))
+world('A1')
+del said[:], typed[:], copied[:]
+out = listen.act(store, '테스트 돌려 줘', dict(os.environ), speak=said.append, typer=refuse, copy=copied.append)
+check('③ control: outside cmux nothing is typed; the words go to the clipboard', out['did'] == 'kept' and copied,
+      out)
+
+# ④ nothing heard, Whisper's quiet words, no engine ----------------------------------------------------------------
+del heard_files[:]
+out = go_listen('안 불려야 함', how='listen', source=iter(tone(ROOM, 20)))
+check('④ nothing heard: the engine is not called, nothing typed, "아무 말도 못 들었어요" said',
+      out['did'] == 'nothing' and not heard_files and not typed and said == ['아무 말도 못 들었어요.'], (out, said))
+out = go_listen('시청해 주셔서 감사합니다.', how='listen', source=iter(tone(ROOM, 0.5) + tone(VOICE, 0.5) + tone(ROOM, 3)))
+check('④ what Whisper writes for a short noise is dropped, not sent', out['did'] == 'nothing' and not typed
+      and out.get('dropped'), out)
+out = go_listen('감사합니다 진짜 고마워 이 테스트 꼭 돌려 줘', how='listen')
+check('④ control: real words that start with 감사합니다 are sent', out['did'] == 'sent', out)
+del said[:]
+out = listen.turn(store, 'listen', ENV, source=iter(tone(VOICE, 1)), speak=said.append)
+check('④ no STT engine: said, nothing recorded or typed', out['did'] == 'no engine' and 'whisper' in out['reason'], out)
+check('④ the recording is removed once written down', heard_files and not any(p.exists() for p in heard_files)
+      and not list((home / 'voice').glob('listen.*')), [str(p) for p in heard_files])
+
+# ⑤ how the listening ends, said -------------------------------------------------------------------------------------
+cases = {'올빗 듣기 홀드로': 'hold', '듣기 방식 리슨으로 바꿔 줘': 'listen', '올빗 듣기 모드를 탭으로': 'listen',
+         'listen hold': 'hold', '받아쓰기 홀드로 해 줘': 'hold'}
+wrong = {t: voice.listen_control(t) for t, want in cases.items() if voice.listen_control(t) != want}
+check('⑤ the ways of saying it', not wrong, wrong)
+controls = ['듣기 평가 문제 만들어 줘', '보이스 홀드로', '올빗 음성 꺼', '홀드로 바꿔 줘', '듣기 홀드 기능을 구현해 줘']
+leaked = [t for t in controls if voice.listen_control(t)]
+check('⑤ controls: work for the model, Claude\'s /voice and Orbit\'s voice switch are not this', not leaked, leaked)
+
+# ⑥ the shortcut's keys ---------------------------------------------------------------------------------------------
+ok_keys = {'ctrl+shift+space': (49, 0x1200), 'Shift+Ctrl+Space': (49, 0x1200), 'option+cmd+f19': (80, 0x900),
+           'f19': (80, 0)}
+bad = {k: hotkey.parse(k)[:2] for k, want in ok_keys.items() if hotkey.parse(k)[:2] != want}
+check('⑥ keys joined by + (any order, any case)', not bad, bad)
+refused = []
+for spec in ('space', 'a', 'ctrl+banana', 'hyper+space', ''):
+    try:
+        hotkey.parse(spec)
+    except ValueError:
+        refused.append(spec)
+check('⑥ controls: a bare letter or space, an unknown key or modifier, nothing', len(refused) == 5, refused)
+
+
+
+# ⑧ continuous ------------------------------------------------------------------------------------------------------
+def heard_in_turns(*texts):
+    left = list(texts)
+    return lambda path: left.pop(0) if left else ''
+
+
+def press_after(seconds):
+    count = [0]
+
+    def stopped():
+        count[0] += 1
+        return count[0] * listen.STEP >= seconds
+    return stopped
+
+
+def conv(texts, sound, stopped=None, speaking=lambda: False):
+    world('A1')
+    del said[:], typed[:], copied[:]
+    return listen.converse(store, ENV, iter(sound), stopped or (lambda: False), heard_in_turns(*texts), said.append,
+                           typer=lambda target, steps: typed.append((target['target'], steps)),
+                           copy=copied.append, play=lambda name: None, speaking=speaking)
+
+
+talk = tone(VOICE, 1.0) + tone(ROOM, 1.6)
+out = conv(['테스트 돌려 줘', '린트도 돌려 줘'], talk + talk + tone(ROOM, 1), press_after(5.8))
+check('⑧ continuous: each stretch of words is written down and sent, turn after turn, until the second press',
+      out['ended'] == 'stopped' and [t[1][0][1] for t in typed] == ['테스트 돌려 줘', '린트도 돌려 줘'], (out, typed))
+out = conv(['테스트 돌려 줘'], tone(ROOM, 12) + talk + tone(ROOM, 1), press_after(15.2))
+check('⑧ continuous: a quiet room longer than %d s does not end it and says nothing' % listen.START_WAIT,
+      out['ended'] == 'stopped' and len(typed) == 1 and '아무 말도' not in ' '.join(said), (out, said))
+out = conv(['그만 들어', '안 보내져야 함'], talk + talk + tone(ROOM, 3))
+check('⑧ continuous: "그만 들어" ends it; nothing after it is sent', out['ended'] == 'said stop' and not typed, (out, typed))
+ticks2 = [0]
+
+
+def orbit_talks():
+    ticks2[0] += 1
+    return ticks2[0] * listen.STEP * 4 < 1.2               # Orbit speaks over the first stretch of sound
+out = conv(['내 목소리가 아님', '테스트 돌려 줘'], talk + talk + tone(ROOM, 1), press_after(5.8), speaking=orbit_talks)
+check("⑧ continuous: what is heard while Orbit speaks is dropped (its own words are not sent back)",
+      [t[1][0][1] for t in typed] == ['내 목소리가 아님'] or [t[1][0][1] for t in typed] == ['테스트 돌려 줘'], typed)
+check('⑧ …only the stretch after Orbit stopped speaking was written down', len(typed) == 1, typed)
+del events[:]
+live.clear()
+t = fake_trigger('continuous')
+seen = [t.pressed(), t.released(), t.pressed()]
+check('⑧ the shortcut in continuous: press starts, release nothing, press again stops',
+      seen == ['started', None, 'stopped'], seen)
+starts = []
+listen.start_detached = lambda home, how='continuous', environ=None: starts.append(how) or 4321
+out = voice.on_prompt(store, {'prompt': '올빗 대화 모드 켜', 'session_id': 's'}, speak=said.append)
+check('⑧ "올빗 대화 모드 켜" typed or said is answered by Orbit (blocked)', out and out['decision'] == 'block', out)
+check('⑧ …and starts a continuous listening away from the session', starts == ['continuous'], starts)
+listen.stop_file(home, os.getpid()).parent.mkdir(parents=True, exist_ok=True)
+listen.recording_file(home, os.getpid()).write_text('continuous')
+out = voice.on_prompt(store, {'prompt': '그만 들어', 'session_id': 's'}, speak=said.append)
+check('⑧ "그만 들어" asks every running listening to end (its stop file)', listen.stop_file(home, os.getpid()).exists()
+      and out['decision'] == 'block', out)
+for leftover in (listen.stop_file(home, os.getpid()), listen.recording_file(home, os.getpid())):
+    leftover.unlink()
+check('⑧ controls: "대화 모드 컴포넌트 만들어 줘", "그만해" are not this',
+      not voice.converse_control('대화 모드 컴포넌트 만들어 줘') and not voice.converse_control('그만해'))
+
+
+# ⑦ through the real prompt hook ----------------------------------------------------------------------------------
+def hook(payload):
+    return subprocess.run([sys.executable, '-m', 'harness.cli', '--home', str(home), 'hook', 'prompt', '--host',
+                           'claude'], input=json.dumps(payload), capture_output=True, text=True, timeout=60,
+                          env=dict(os.environ, PYTHONPATH=str(ROOT), CLAUDE_CODE_ENTRYPOINT='cli'), cwd=str(WORK))
+
+
+done = hook({'session_id': 'h-1', 'cwd': str(WORK), 'prompt': '올빗 듣기 홀드로'})
+out = json.loads(done.stdout or '{}')
+check('⑦ through the prompt hook: "올빗 듣기 홀드로" is answered by Orbit (blocked) and set for every session',
+      out.get('decision') == 'block' and listen.how_now(Store(home)) == 'hold', (done.stdout, done.stderr[-400:]))
+done = hook({'session_id': 'h-2', 'cwd': str(WORK), 'prompt': '듣기 평가 문제 만들어 줘'})
+check('⑦ control: work for the model is not blocked', '"block"' not in done.stdout, done.stdout)
+
+# the real shortcut (opt-in) ------------------------------------------------------------------------------------------
+if os.environ.get('ORBIT_LISTEN_REAL') == '1' and sys.platform == 'darwin':
+    real_home = WORK / 'real'
+    program = WORK / 'fake-orbit'
+    program.write_text('#!/bin/sh\necho "$@" >> "%s"\n' % (WORK / 'started.txt'))
+    program.chmod(0o755)
+    code = ('import sys; sys.path.insert(0, %r); from harness import hotkey; '
+            'sys.exit(hotkey.run(%r, "ctrl+option+cmd+f19", [%r]))' % (str(ROOT), str(real_home), str(program)))
+    item = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    for _ in range(50):
+        if hotkey.status_file(real_home).exists():
+            break
+        time.sleep(.1)
+    noted = json.loads(hotkey.status_file(real_home).read_text()) if hotkey.status_file(real_home).exists() else {}
+    pressed = subprocess.run(['osascript', '-e', 'tell application "System Events" to key code 80 using '
+                              '{command down, option down, control down}'], capture_output=True, text=True)
+    time.sleep(1.5)
+    item.terminate()
+    log_text = item.communicate(timeout=5)[0]
+    started = (WORK / 'started.txt').read_text() if (WORK / 'started.txt').exists() else ''
+    check('REAL the shortcut is registered and a press starts "listen --how listen --from-hotkey"',
+          noted.get('registered') is True and 'listen --how listen --from-hotkey' in started,
+          (noted, pressed.stderr, log_text[-300:], started))
+
+store.close()
+# ⑬ outside cmux (a login item) with cmux's own setting untouched: a pane's pass, kept by the hook, is lent
+from harness import go  # noqa: E402
+GUARD = WORK / 'cmux-guarded'
+GUARD.write_text('''#!/usr/bin/env python3
+import os, sys
+if os.environ.get('CMUX_SOCKET_CAPABILITY') != 'pass-live':
+    print('Error: ERROR: 액세스 거부됨 - cmux 내부에서 시작된 프로세스만 연결할 수 있습니다', file=sys.stderr)
+    sys.exit(1)
+os.execv(sys.argv[0].replace('cmux-guarded', 'cmux'), [sys.argv[0]] + sys.argv[1:])
+''')
+GUARD.chmod(0o755)
+world(active='A1', A1=CLAUDE)
+access_home = WORK / 'access'
+outside = dict(os.environ, PATH='/usr/bin:/bin', CMUX_BUNDLED_CLI_PATH=str(GUARD))
+check('⑬ control: outside cmux with no pass kept, cmux refuses (no layout)',
+      go.lend_access(access_home, dict(outside)) is None and go.layout(dict(outside)) is None)
+pane_env = {'CMUX_SOCKET_CAPABILITY': 'pass-dead', 'CMUX_SURFACE_ID': 'S-old', 'CMUX_BUNDLED_CLI_PATH': str(GUARD)}
+check('⑬ a pane\'s hook keeps its pass', go.remember_access(access_home, pane_env, now=100.0))
+go.remember_access(access_home, dict(pane_env, CMUX_SOCKET_CAPABILITY='pass-live', CMUX_SURFACE_ID='S-new'), now=50.0)
+go.remember_access(access_home, dict(pane_env, CMUX_SOCKET_CAPABILITY='pass-dead2', CMUX_SURFACE_ID='S-gone'), now=200.0)
+kept = access_home / 'voice' / go.ACCESS_FILE
+check('⑬ kept in a 0600 file, one entry a pane', kept.exists() and oct(kept.stat().st_mode & 0o777) == '0o600'
+      and set(json.loads(kept.read_text())) == {'S-old', 'S-new', 'S-gone'}, kept.read_text() if kept.exists() else '')
+check('⑬ the same pass again soon is not written again', not go.remember_access(access_home, pane_env, now=160.0))
+lent_env = dict(outside)
+lent = go.lend_access(access_home, lent_env)
+check('⑬ outside cmux: the newest pass cmux takes is lent (refused ones dropped)', lent == 'S-new'
+      and lent_env.get('CMUX_SOCKET_CAPABILITY') == 'pass-live'
+      and set(json.loads(kept.read_text())) == {'S-new'}, (lent, kept.read_text()))
+view = go.layout(lent_env)
+check('⑬ and with it cmux answers: the keyboard\'s pane is found', bool(view) and view['active']['surface'] == 'A1', view)
+inside = dict(outside, CMUX_SOCKET_CAPABILITY='its-own')
+check('⑬ control: a process inside a pane keeps its own pass', go.lend_access(access_home, inside) is None
+      and inside['CMUX_SOCKET_CAPABILITY'] == 'its-own')
+real_hook_home = WORK / 'access-hook'
+done = subprocess.run([sys.executable, '-m', 'harness.cli', '--home', str(real_hook_home), 'hook', 'session-start',
+                       '--host', 'claude'], input=json.dumps({'session_id': 'h-1', 'cwd': str(WORK)}),
+                      capture_output=True, text=True, timeout=60, cwd=str(WORK),
+                      env=dict(os.environ, PYTHONPATH=str(ROOT), CMUX_SOCKET_CAPABILITY='pass-live',
+                               CMUX_SURFACE_ID='S-hook', CMUX_BUNDLED_CLI_PATH=str(GUARD)))
+hooked = real_hook_home / 'voice' / go.ACCESS_FILE
+check('⑬ the real hook keeps the pane\'s pass', hooked.exists()
+      and json.loads(hooked.read_text()).get('S-hook', {}).get('capability') == 'pass-live',
+      done.stdout + done.stderr)
+
+print('\n%d failed' % len(FAILED) if FAILED else '\nall passed')
+sys.exit(1 if FAILED else 0)

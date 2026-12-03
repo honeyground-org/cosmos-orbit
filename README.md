@@ -1190,6 +1190,33 @@ waits until the microphone closes. `cosmos-orbit voice status` shows where answe
 devices are read from Core Audio (macOS; nothing to install). Checked by `tests/verify_voice.py` (a fake cmux, a
 fake speech engine and a fake earphone and microphone, with controls, then the real Core Audio and say).
 
+### Orbit's own listening: a shortcut, then a move or a message
+
+`cosmos-orbit listen` listens once, only when called: it records from the default microphone (ffmpeg), writes it down
+on this Mac with the STT engine you installed (`cosmos-orbit voice install whisper`; nothing is sent out) and then:
+
+- a move ("루미 위젯으로", "옆 칸으로", "3번으로") moves there, as when typed;
+- Orbit's own switches ("올빗 음성 꺼", "보이스 탭으로", "코덱스 멈춰", "올빗 듣기 홀드로") are done;
+- anything else is typed into the pane the keyboard is in and sent, when that pane runs Claude Code or Codex. A shell
+  pane is not typed into (it would run the words), and a pane holding your draft refuses the keys: the words are then
+  left on the clipboard and Orbit says so.
+
+What was done is said in a few words, unless Orbit's voice is off. A short sound marks the microphone opening and
+closing. Nothing heard is not written down at all (Whisper writes "시청해 주셔서 감사합니다" for a quiet room).
+
+```bash
+cosmos-orbit voice hotkey on                 # a login item: ctrl+shift+space anywhere calls it (--key option+cmd+f19, …)
+cosmos-orbit voice listen hold               # hold: heard while the keys are held (a short tap listens on as listen)
+cosmos-orbit voice listen listen             # listen (built in): one press, heard until the words end; press again to stop
+cosmos-orbit voice hotkey status | off
+```
+
+The way it listens is also said, to any session: "올빗 듣기 홀드로", "듣기 방식 리슨으로". It goes no further than Orbit and
+applies from the next press. The shortcut is registered with macOS's own hot keys: no Accessibility or Input Monitoring
+permission, nothing else typed is seen; another app already using the keys is reported by `voice hotkey status`.
+Checked by `tests/verify_listen.py` (fake sound levels, engine and cmux; `ORBIT_LISTEN_REAL=1` presses a real shortcut
+through System Events and sees the listening it starts).
+
 ## Unattended in a private clone
 
 ```sh

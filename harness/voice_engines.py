@@ -8,13 +8,14 @@ An engine is data: ENGINES below, or your own under settings.json "voice" -> "en
 listed one there changes only what you give, its voice say). Its kind (tts or stt); what it installs (Python packages,
 in an environment of its own under <home>/voice/engines/NAME, never Orbit's or the system's); the steps that fetch its
 model (prepare); and the argv that does the work:
-  speak:      {text} {wav} {lang} {voice}   writes the audio file {wav}
+  speak:      {text} {wav} {lang} {voice}   writes the audio file {wav}; its voice and the voices it has (voices)
   transcribe: {audio} {out} {lang}          writes {out}/<the audio's stem>.txt
 with {dir} the engine's folder, {bin} its environment's bin and {model} its model. Nothing of it comes with Orbit: say
 speaks until `cosmos-orbit voice install NAME`, which installs, fetches the model, checks with one Korean line and
 selects it; `voice use NAME` picks another, `voice remove NAME` deletes one. An engine that sends what it reads out
 of this machine (sends_out) is installed and selected only with --allow-remote. A selected engine that is missing or
-fails is not silence: the line is read by say (voice.py).
+fails is not silence: the line is read by say (voice.py). `voice --voice NAME` picks the voice of the engine that
+reads now (supertonic: F1-F5, M1-M5; say: a macOS voice), `voice say --voice NAME "…"` tries one for a line.
 
 Measured on an M4 Pro, 2026-12-03, reading "루미 위젯 세션이 답을 기다려요. 92번 PR을 머지하고 설치할까요?", each engine's audio
 written back by Whisper large-v3-turbo:
@@ -50,7 +51,7 @@ ENGINES = {
         'packages': ['supertonic==1.3.1'], 'env': {'SUPERTONIC_CACHE_DIR': '{dir}/models'},
         'prepare': [['{bin}/supertonic', 'download']],
         'speak': ['{bin}/supertonic', 'tts', '{text}', '-o', '{wav}', '--lang', '{lang}', '--voice', '{voice}'],
-        'voice': 'F1', 'ext': 'wav',
+        'voice': 'F1', 'voices': ['F1', 'F2', 'F3', 'F4', 'F5', 'M1', 'M2', 'M3', 'M4', 'M5'], 'ext': 'wav',
         'note': 'its repository was archived in 2026-09 (Supertone dissolved); the code and the weights keep working'},
     'whisper': {
         'kind': 'stt', 'title': 'Whisper large-v3-turbo on Apple Silicon (mlx-whisper)', 'license': 'MIT',
@@ -59,7 +60,7 @@ ENGINES = {
         'model': 'mlx-community/whisper-large-v3-turbo',
         'prepare': [['{bin}/python', '-c', 'from huggingface_hub import snapshot_download as get; get("{model}")']],
         'transcribe': ['{bin}/mlx_whisper', '{audio}', '--model', '{model}', '--language', '{lang}', '--output-dir',
-                       '{out}', '--output-format', 'txt', '--verbose', 'False']},
+                       '{out}', '--output-format', 'json', '--word-timestamps', 'True', '--verbose', 'False']},
     'edge': {
         'kind': 'tts', 'title': "Microsoft Edge's neural voices (edge-tts): each line is sent to Microsoft",
         'license': 'edge-tts is LGPL-3.0; the voices are a Microsoft service', 'size': 'a few MB', 'python': '>=3.9',
@@ -161,7 +162,31 @@ def runner(store, kind, section=None):
     base = _base(store.home, name, spec)
     return {'name': name, 'kind': kind, 'argv': fill(spec.get('speak' if kind == 'tts' else 'transcribe') or [], base),
             'env': _env(store.home, name, spec), 'ext': spec.get('ext') or 'wav', 'voice': spec.get('voice') or '',
-            'voice_other': spec.get('voice_other') or spec.get('voice') or ''}
+            'voice_other': spec.get('voice_other') or spec.get('voice') or '', 'voices': list(spec.get('voices') or [])}
+
+
+def speaker(store, section=None):
+    """The engine that reads now when it is not say: (name, spec), or None (say chosen, or an unknown name)."""
+    section = _section(store) if section is None else section
+    name = selected(section, 'tts')
+    spec = catalog(section=section).get(name or '')
+    if not spec or spec.get('builtin') or spec.get('kind') != 'tts':
+        return None
+    return name, spec
+
+
+def voice_named(name, spec, wanted):
+    """The engine's own name for a voice asked for (any case), checked against its list when it has one."""
+    wanted = str(wanted or '').strip()
+    listed = [str(v) for v in spec.get('voices') or []]
+    if not wanted or not listed:
+        return wanted
+    if wanted.isdigit() and 1 <= int(wanted) <= len(listed):
+        return listed[int(wanted) - 1]                 # its number in `voice voices`
+    for one in listed:
+        if one.lower() == wanted.lower():
+            return one
+    raise ValueError('%s reads with %s; not %s' % (name, ', '.join(listed), wanted))
 
 
 def render(run, text, korean, where, timeout=60):
@@ -185,8 +210,28 @@ def render(run, text, korean, where, timeout=60):
     return out
 
 
-def transcribe(run, audio, korean=True, where=None, timeout=120):
-    """What was said in an audio file, by an engine (runner() of kind stt). Raises RuntimeError when it fails."""
+WORD_FLOOR = 0.5   # every word below this: words made up from a noise, not said (measured on an M4 Pro, 2026-12-03:
+                   # pink noise written as "감사합니다." at 0.18; the same said by Supertonic 1.00; "루미 위젯으로 옮겨줘"
+                   # 0.88-0.98; Whisper's no_speech_prob was 0 for all of them in mlx-whisper, so it cannot tell)
+
+
+def heard_of(data):
+    """(text, dropped) from an engine's JSON (segments, their words with a probability): the words, or '' and what
+    was written when every word is below WORD_FLOOR."""
+    segments = data.get('segments') if isinstance(data, dict) else None
+    segments = segments if isinstance(segments, list) else []
+    text = ''.join(str(s.get('text') or '') for s in segments if isinstance(s, dict)).strip() \
+        or str((data or {}).get('text') or '').strip()
+    words = [w for s in segments if isinstance(s, dict) for w in (s.get('words') or []) if isinstance(w, dict)]
+    chances = [w['probability'] for w in words if isinstance(w.get('probability'), (int, float))]
+    if text and chances and max(chances) < WORD_FLOOR:
+        return '', text
+    return text, None
+
+
+def transcribe(run, audio, korean=True, where=None, timeout=120, details=None):
+    """What was said in an audio file, by an engine (runner() of kind stt). Raises RuntimeError when it fails. An
+    engine writing JSON with word probabilities has its made-up words dropped (heard_of; details['dropped'])."""
     where = Path(where or Path(audio).parent) / ('heard.%d.%d' % (os.getpid(), int(time.time() * 1000)))
     where.mkdir(parents=True, exist_ok=True)              # its own folder: what it writes is the one .txt there
     argv = fill(run['argv'], {'audio': str(audio), 'out': str(where), 'lang': 'ko' if korean else 'en'})
@@ -196,10 +241,19 @@ def transcribe(run, audio, korean=True, where=None, timeout=120):
     except (OSError, subprocess.SubprocessError) as error:
         raise RuntimeError('%s did not run: %s' % (run.get('name'), error))
     written = sorted(where.glob('*.txt'))
-    if done.returncode != 0 or not written:
+    as_json = sorted(where.glob('*.json'))
+    if done.returncode != 0 or not (written or as_json):
         raise RuntimeError('%s failed (exit %s): %s' % (run.get('name'), done.returncode,
                                                          (done.stderr or done.stdout or '').strip()[-300:]))
-    text = written[0].read_text(encoding='utf-8').strip()
+    if as_json:
+        try:
+            text, dropped = heard_of(json.loads(as_json[0].read_text(encoding='utf-8')))
+        except ValueError as error:
+            raise RuntimeError('%s wrote JSON that does not read: %s' % (run.get('name'), error))
+        if dropped and details is not None:
+            details['dropped'] = dropped
+    else:
+        text = written[0].read_text(encoding='utf-8').strip()
     shutil.rmtree(where, ignore_errors=True)
     return text
 
@@ -372,7 +426,7 @@ def listing(store):
         row = {'name': name, 'kind': spec.get('kind'), 'title': spec.get('title') or '',
                'installed': installed(store.home, name, spec), 'selected': selected(section, spec.get('kind')) == name,
                'runs_here': supported(spec)}
-        for key in ('size', 'license', 'sends_out', 'note'):
+        for key in ('size', 'license', 'sends_out', 'note', 'voice', 'voices'):
             if spec.get(key):
                 row[key] = spec[key]
         record = folder(store.home, name) / 'installed.json'
