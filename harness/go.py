@@ -34,7 +34,8 @@ import time
 HANGUL = re.compile(r'[가-힣]')
 MAX_PROMPT = 40                     # a move is a short line; a longer prompt is work for the model
 VERBS = r'(?:옮겨|옮기|이동|전환|넘어가|가|바꿔|돌아가)'
-TAIL = r'(?:\s*(?:해|하자|해요|해라|줘|주세요|줄래|줄래요|자|요|봐|라|볼까))*'
+TAIL = (r'(?:\s*(?:해|하자|해요|해라|해봐|줘|줘요|줘봐|주라|주세요|주실래요|주시겠어요|주시겠어|줄래|줄래요|줄래요|'
+        r'줄수\s*있어|줄\s*수\s*있어요?|자|요|봐|봐요|라|볼까|볼까요))*')
 KO_MOVE = re.compile(r'^(?P<target>.+?)\s*(?:으로|로|에)\s*(?:좀\s*)?' + VERBS + TAIL + r'$')
 EN_MOVE = re.compile(r'^(?:please\s+)?(?:switch|go|move|jump)\s+(?:back\s+)?to\s+(?P<target>.+?)(?:\s+please)?$', re.I)
 SUFFIX = re.compile(r'\s*(?:세션|작업\s*공간|탭|화면|쪽|session|workspace|tab|pane)$', re.I)
@@ -43,6 +44,16 @@ NEXT_PANE = re.compile(r'^(?:옆|다른|반대편?|오른쪽|왼쪽)\s*칸$|^(?:
 NEXT = re.compile(r'^(?:다음|아래)$|^next$', re.I)
 PREVIOUS = re.compile(r'^(?:이전|위|앞)$|^(?:previous|prev)$', re.I)
 SPLIT = re.compile(r'[\s·|/\-_:.,()\[\]]+')
+# What a dictation writes around the words (Claude Code's /voice and the Mac's dictation through an earphone's
+# microphone, the user 2026-12-03: "음성의 경우 명령을 블루투스 이어폰을 사용하는 경우도 잘 동작이 되어야 해."): commas,
+# periods and question marks, a filler or the assistant's name first ("음, …", "올빗, …"), numbers in words ("삼 번",
+# "세 번째").
+PUNCT = re.compile(r'[,，、!?！？。…~"“”‘’]+|(?<![0-9A-Za-z])\.|\.(?![0-9A-Za-z])')
+FILLER = re.compile(r'^(?:(?:음+|으음|어+|아+|자|그럼|그러면|저기요?|있잖아|이제|일단|오케이|okay|ok|hey|헤이)\s+'
+                    r'|(?:올빗아?|orbit)\s+)+', re.I)
+SINO = {'일': 1, '이': 2, '삼': 3, '사': 4, '오': 5, '육': 6, '륙': 6, '칠': 7, '팔': 8, '구': 9}
+NATIVE = {'첫': 1, '한': 1, '하나': 1, '두': 2, '둘': 2, '세': 3, '셋': 3, '네': 4, '넷': 4, '다섯': 5, '여섯': 6,
+          '일곱': 7, '여덟': 8, '아홉': 9, '열': 10}
 
 
 def cli(environ=None):
@@ -119,16 +130,50 @@ def place(view, surface):
 EXPLICIT = re.compile(r'세션|작업\s*공간|칸|탭|하던|하는|했던|session|workspace|pane|tab', re.I)
 
 
+def plain(text):
+    """A prompt as typed or dictated, made plain: the punctuation a dictation adds gone, spaces collapsed."""
+    return ' '.join(PUNCT.sub(' ', str(text or '')).split())
+
+
+def _unfilled(target):
+    """A target without the filler or the name said before it ("음, 루미 위젯" → "루미 위젯"), unless nothing is
+    left of it then ("올빗 세션" stays)."""
+    bare = FILLER.sub('', target).strip()
+    return bare if bare and SUFFIX.sub('', bare).strip() else target
+
+
+def number_of(text, bare=False):
+    """The number a place is called by, typed or dictated: "3번", "3", "삼 번", "세 번째", "셋째", "2번이요"
+    (bare: "둘", "셋" alone too, as an answer to a numbered list); None for anything else."""
+    said = re.sub(r'\s+', '', plain(text)).lower()
+    said = re.sub(r'(?:이요|요|거|것|세션)+$', '', said)
+    found = re.fullmatch(r'(\d{1,2})(?:번째|번|째|th|st|nd|rd)?', said)
+    if found:
+        return int(found.group(1))
+    found = re.fullmatch(r'([일이삼사오육륙칠팔구십]{1,3})(?:번째|번)', said)
+    if found:
+        digits = found.group(1)
+        tens, _, ones = digits.partition('십') if '십' in digits else ('', '', digits)
+        if '십' in digits:
+            value = (SINO.get(tens, 0) if tens else 1) * 10 + (SINO.get(ones, 0) if ones else 0)
+            return value if (not tens or tens in SINO) and (not ones or ones in SINO) else None
+        return SINO.get(digits)
+    found = re.fullmatch(r'(첫|한|하나|두|둘|세|셋|네|넷|다섯|여섯|일곱|여덟|아홉|열)(번째|째|번)?', said)
+    if found and (found.group(2) or bare):
+        return NATIVE[found.group(1)]
+    return None
+
+
 def asked(text):
     """{'target': the place a short prompt asks to move to, as said; 'explicit': it says it is a session (세션, 칸,
     "…하던"), so its work may name it and an unknown name is asked back}, or None for anything else."""
-    text = ' '.join(str(text or '').split()).strip().rstrip('.!?。')
-    if not text or len(text) > MAX_PROMPT:
+    text = plain(text)
+    if not text or len(FILLER.sub('', text)) > MAX_PROMPT:
         return None
-    found = KO_MOVE.match(text) or EN_MOVE.match(text)
+    found = KO_MOVE.match(text) or EN_MOVE.match(text) or EN_MOVE.match(FILLER.sub('', text).strip())
     if not found:
         return None
-    target = found.group('target').strip()
+    target = _unfilled(found.group('target').strip())
     explicit = bool(EXPLICIT.search(target))
     if not NEXT_PANE.match(target):
         target = SUFFIX.sub('', target).strip()
@@ -233,9 +278,8 @@ def resolve(view, target, explicit=False):
     here_ws, here_t = _here(view)
     window = (here_ws or {}).get('window') or (workspaces[0]['window'] if workspaces else None)
     same_window = [w for w in workspaces if w['window'] == window]
-    number = NUMBER.match(target)
-    if number:
-        wanted = int(number.group(1))
+    wanted = number_of(target)
+    if wanted:
         for workspace in same_window:
             if workspace['number'] == wanted:
                 return dict(candidate(workspace, None), tier='sure', workspace=workspace, terminal=None,
@@ -380,8 +424,10 @@ def describe(store, view):
 
 PENDING = 'go_pending:'
 PENDING_SECONDS = 180
-YES = re.compile(r'^(?:응|어|네|넵|예|맞아|맞아요|맞습니다|맞네|그래|그래요|좋아|ㅇㅇ|yes|yep|yeah|right|correct)'
-                 r'(?:\s*(?:맞아|맞아요|여기|여기야|요))*$', re.I)
+YES = re.compile(r'^(?:응+|어|네+|넵|예|맞아|맞아요|맞습니다|맞네|맞네요|맞음|그래|그래요|좋아|좋아요|ㅇㅇ|여기|여기야|'
+                 r'여기예요|여기에요|여기요|오케이|yes|yep|yeah|right|correct|ok|okay)'
+                 r'(?:\s*(?:응|네|예|맞아|맞아요|맞습니다|맞네요|맞음|여기|여기야|여기예요|여기에요|여기요|거기|이거야|'
+                 r'그거야|그거예요|요))*$', re.I)
 NO = re.compile(r'^(?:아니|아니야|아니요|아뇨|아닌데|틀려|틀렸어|no|nope|wrong)(?:\s*(?:야|요|에요))?', re.I)
 CANCEL = re.compile(r'^(?:취소|됐어|그만|안\s*가도\s*돼|cancel|never\s*mind)', re.I)
 ORDINAL = {'첫': 1, '한': 1, '하나': 1, '두': 2, '둘': 2, '세': 3, '셋': 3, '네': 4, '넷': 4, '다섯': 5, '여섯': 6}
@@ -537,7 +583,7 @@ def go(store, target, environ=None, run=None, korean=True, explicit=False, origi
 
 def answer(store, state, text, surface, environ=None, run=None, korean=True):
     """The answer to a question Orbit asked in this pane: a result like go()'s, or None to let the prompt on."""
-    words = ' '.join(str(text or '').split()).strip().rstrip('.!?。')
+    words = plain(text)                                  # "네, 맞아요." as a dictation writes it is "네 맞아요"
     forget(store, surface)                                # one answer per question; asking again remembers again
     if not words or len(words) > MAX_PROMPT:
         return None
@@ -570,10 +616,13 @@ def answer(store, state, text, surface, environ=None, run=None, korean=True):
                           'No other match; back where you were. Open now:')
     if state.get('kind') == 'choose':
         candidates = state.get('candidates') or []
-        picked = PICK.match(words)
-        if picked:
-            number = int(picked.group('digits')) if picked.group('digits') else \
-                ORDINAL.get(picked.group('word') or picked.group('bare'), 0)
+        again = asked(words)
+        number = number_of(again['target'] if again else words, bare=True)
+        if not number:
+            picked = PICK.match(words)
+            number = (int(picked.group('digits')) if picked.group('digits') else
+                      ORDINAL.get(picked.group('word') or picked.group('bare'), 0)) if picked else 0
+        if number:
             if 1 <= number <= len(candidates):
                 view = describe(store, layout(env, run))
                 return _arrive(store, view, candidates[number - 1], env, run, korean) if view else None
@@ -581,7 +630,6 @@ def answer(store, state, text, surface, environ=None, run=None, korean=True):
             return {'moved': False, 'said': ('%d번은 없어요. 1번부터 %d번 중에 말해 주세요.' % (number, len(candidates)))
                     if korean else ('There is no %d; say 1 to %d.' % (number, len(candidates))),
                     'speak': ('%d번은 없어요.' % number) if korean else ('There is no %d.' % number), 'place': None}
-        again = asked(words)
         name = again['target'] if again else words
         scored = sorted(((_score(name, c['label']) + _coverage(name, c['label'], c.get('work')), c)
                          for c in candidates), key=lambda s: -s[0])

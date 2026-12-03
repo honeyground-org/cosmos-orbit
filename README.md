@@ -1143,7 +1143,14 @@ name), "3번으로 가" (its place from the top), "AEO 프롬프트 최적화로
 (`cmux focus-panel`) and says where it went, so the next words go to that session. A name that matches nothing goes
 on to the model unchanged ("이 함수를 utils로 옮겨 줘"); several places alike are named back and nothing moves.
 `cosmos-orbit go NAME` does the same from a shell or a Shortcut; `cosmos-orbit go` lists what can be named.
-Checked by `tests/verify_voice.py` (a fake cmux and a fake speech engine, with controls).
+
+With Bluetooth earphones: what a dictation writes is read as typed ("음, 루미 위젯으로 가 줘.", "삼 번으로", "세 번째로",
+"네, 맞아요."). A reading heard on an earphone starts with a moment of silence, so the first words are not lost while
+it wakes. Taking the earphone out (the sound would move to the speakers) stops the reading, and an answer queued for
+it is not read out to the room. Opening a microphone, to give the next command, stops the reading, and the next one
+waits until the microphone closes. `cosmos-orbit voice status` shows where answers are heard now (`heard_on`). The
+devices are read from Core Audio (macOS; nothing to install). Checked by `tests/verify_voice.py` (a fake cmux, a
+fake speech engine and a fake earphone and microphone, with controls, then the real Core Audio and say).
 
 ## Unattended in a private clone
 

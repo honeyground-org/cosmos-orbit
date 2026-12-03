@@ -16,6 +16,17 @@ run says nothing. A "claude -p" run and a "codex exec" run say nothing: nobody i
 "voice"). A Korean answer uses a Korean voice (Yuna when installed, else the first ko_KR voice by its full name: the
 bare "Eddy" is the English one and reads Korean as nothing, measured 2026-12-03). The engine is macOS say, else
 espeak-ng or espeak (ORBIT_VOICE_ENGINE names another); with none the feature says so and stays silent.
+
+Bluetooth earphones (the user, 2026-12-03: "음성의 경우 명령을 블루투스 이어폰을 사용하는 경우도 잘 동작이 되어야 해."; the
+devices are read in audio.py):
+  - an earphone that has been quiet loses the first words while it wakes: a reading heard on one starts with
+    LEAD_MS of silence (macOS say's [[slnc]], measured to add 0.6 s with Yuna and read nothing out);
+  - an earphone taken out or disconnected moves the sound to the speakers: a reading that started on it stops, and one
+    queued for it is dropped, so an answer meant for the ear is not read out to the room;
+  - a microphone opening (the user starting a command with /voice or dictation, which also switches the earphone to
+    its call profile) stops the reading, and a queued one waits until it closes (WAIT_FOR_MIC at most);
+  - a reading that has not ended in its time (say stuck on a device that went away) is stopped, so it cannot hold the
+    one-voice lock and silence every session after it.
 """
 import json
 import os
@@ -25,6 +36,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
+
+from . import audio
 
 SECTION = 'voice'
 ENV = 'ORBIT_VOICE'
@@ -34,6 +48,9 @@ MAX_CHARS = 400
 KOREAN_VOICE = 'Yuna'
 HANGUL = re.compile(r'[가-힣]')
 ENGINES = ('say', 'espeak-ng', 'espeak')
+LEAD_MS = 700                   # a quiet Bluetooth earphone wakes in about this long; the words start after it
+WAIT_FOR_MIC = 60               # seconds a queued reading waits for a microphone someone opened to close
+POLL = 0.2                      # how often a reading looks at the earphone and the microphone
 
 
 def mode_value(value):
@@ -207,7 +224,12 @@ def _slug(value):
 
 
 def spawn(home, request):
-    """A detached speaker: it waits its turn on the voice lock, speaks, and leaves. Returns its pid."""
+    """A detached speaker: it waits its turn on the voice lock, speaks, and leaves. Returns its pid. Where the sound
+    was going when the answer came and who had the microphone then travel with it (audio.py)."""
+    request = dict(request)
+    request.setdefault('route', audio.device('output'))
+    listening = audio.recording()
+    request.setdefault('listening', sorted(listening) if listening is not None else None)
     package_root = str(Path(__file__).resolve().parent.parent)
     env = dict(os.environ)
     env['PYTHONPATH'] = package_root + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
@@ -282,7 +304,71 @@ def command(path, voice):
     return [path, '--stdin'] + (['-v', 'ko'] if voice == KOREAN_VOICE else [])
 
 
-def _speak(request):
+def limit(text):
+    """Seconds a reading may take before it is taken for stuck: Korean is read at about seven characters a second."""
+    return 20 + len(str(text or '')) * 0.25
+
+
+def _note(text):
+    print('%s voice: %s' % (time.strftime('%Y-%m-%dT%H:%M:%S'), text), flush=True)   # the speaker writes to hooks.log
+
+
+def _gone(before, now, probe):
+    """The earphone the sound was going to is gone: Bluetooth before, something else now (the speakers)."""
+    return probe.wireless(before) and bool(now) and not probe.wireless(now)
+
+
+def _talking(probe, before):
+    """Pids that opened the microphone since the answer came (None: it cannot be told)."""
+    now = probe.recording()
+    if now is None or before is None:
+        return set()
+    return set(now) - set(before)
+
+
+def _wait_for_mic(probe, before, mine, wait=WAIT_FOR_MIC):
+    """While someone is talking, a queued reading waits. False: stopped meanwhile, or the microphone stayed open."""
+    deadline = time.time() + wait
+    while _talking(probe, before):
+        if not mine.exists() or time.time() >= deadline:
+            return False
+        time.sleep(POLL)
+    return True
+
+
+def play(argv, text, probe=audio, route=None, before=None, seconds=None):
+    """Run the engine on the text and watch it: 'done', or why it was stopped ('earphone gone', 'microphone opened',
+    'stuck')."""
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        process.stdin.write(text.encode('utf-8'))
+        process.stdin.close()
+    except OSError:
+        pass
+    deadline = time.time() + (seconds if seconds is not None else limit(text))
+    while True:
+        try:
+            process.wait(timeout=POLL)
+            return 'done'
+        except subprocess.TimeoutExpired:
+            pass
+        why = None
+        if time.time() >= deadline:
+            why = 'stuck'
+        elif _gone(route, probe.device('output'), probe):
+            why = 'earphone gone'
+        elif _talking(probe, before) - {process.pid}:
+            why = 'microphone opened'
+        if why:
+            process.terminate()
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            return why
+
+
+def _speak(request, probe=audio):
     import fcntl
     home = request['home']
     mine = _dir(home) / ('%s.%d.pid' % (_slug(request.get('session')), os.getpid()))
@@ -291,9 +377,23 @@ def _speak(request):
             fcntl.flock(lock, fcntl.LOCK_EX)            # one voice at a time: the others wait here, in order
             if not mine.exists():
                 return                                  # stopped while it waited
+            before = request.get('listening')
+            if not _wait_for_mic(probe, before, mine):
+                _note('not read: the microphone stayed open (someone talking) or it was stopped')
+                return
+            route = probe.device('output')
+            if _gone(request.get('route'), route, probe):
+                _note('not read: the earphone it was for (%s) is gone; the sound would go to %s'
+                      % ((request.get('route') or {}).get('name'), (route or {}).get('name')))
+                return
             voice = pick(request['engine'], request.get('korean'), request.get('voice'))
-            subprocess.run(command(request['engine'], voice), input=request['text'].encode('utf-8'),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+            text = request['text']
+            if probe.wireless(route) and os.path.basename(request['engine']) == 'say':
+                text = '[[slnc %d]]' % LEAD_MS + text         # the earphone wakes before the first word
+            outcome = play(command(request['engine'], voice), text, probe, route if probe.wireless(route) else None,
+                           before, request.get('seconds'))
+            if outcome != 'done':
+                _note('stopped: %s' % outcome)
     finally:
         try:
             mine.unlink()
@@ -368,6 +468,10 @@ def configure(store, scope, session=None, mode=None, voice=None, sentences=None,
 
 def view(store, session=None, how=None, changed=None):
     result = dict(effective(store, session), session=session, session_from=how)
+    heard_on = audio.device('output')
+    if heard_on:
+        result['heard_on'] = heard_on                  # where answers are heard now: the earphone, the speakers…
+        result['microphone'] = audio.device('input')
     if result['engine']:
         result['korean_voice'] = pick(result['engine'], True, result['voice'])
     else:

@@ -24,6 +24,12 @@ fake speech engine; nothing is said aloud and no real screen moves.
 ⑨ one voice at a time: two answers finishing together are heard one after the other
 ⑩ the voice: Yuna first for Korean, else a ko_KR voice by its full listed name (the bare "Eddy" is the English one);
    English answers keep the system voice; a voice that was set is used when installed
+⑫ dictated through an earphone's microphone: commas and periods, a filler or "올빗" first, numbers in words ("삼 번",
+   "세 번째", "이 번"), "네, 맞아요." — read as typed; controls: work for the model, a name that is all there is
+⑬ heard on a Bluetooth earphone (fake earphone and microphone, then the real Core Audio and say): a lead-in of
+   silence while it wakes; stopped when it is taken out (not read to the room) or a microphone opens; a queued reading
+   waits for the microphone; a stuck engine is stopped; controls: the speakers, another engine, an earphone put in,
+   a microphone open since before, nothing readable
 """
 import json
 import os
@@ -495,6 +501,219 @@ second = json.loads(done.stdout or '{}')
 check('⑪ real hooks: asked in one pane, confirmed in the pane it moved to', '맞나요' in first.get('reason', '')
       and ['focus-panel', '--panel', 'D2', '--workspace', 'WD'] in moves() and second.get('decision') == 'block'
       and '좋아요' in second.get('reason', ''), (first, second, moves()))
+
+# ⑫ dictated through an earphone's microphone (the user, 2026-12-03: "음성의 경우 명령을 블루투스 이어폰을 사용하는 경우도
+# 잘 동작이 되어야 해."): the punctuation a dictation adds, a filler or "올빗" first, numbers in words, a polite ending
+for spoken, want in (('루미 위젯으로 옮겨 줘.', '루미 위젯'), ('음, 루미 위젯으로 가 줘.', '루미 위젯'),
+                     ('자 루미 위젯으로 가줘', '루미 위젯'), ('올빗, 루미 위젯으로 옮겨 줘.', '루미 위젯'),
+                     ('루미 위젯으로 가 주실래요?', '루미 위젯'), ('OK, switch to lumi widget.', 'lumi widget')):
+    got = go.asked(spoken)
+    check('⑫ dictated "%s" asks for %s' % (spoken, want), got and got['target'] == want, got)
+for spoken, want in (('3번으로 가 줘.', 3), ('삼 번으로 가 줘', 3), ('삼번으로 가줘', 3), ('세 번째로 가 줘', 3),
+                     ('두 번째로 옮겨 줘', 2), ('십이 번으로 가 줘', 12)):
+    got = go.asked(spoken)
+    check('⑫ dictated "%s" is place %d' % (spoken, want), got and go.number_of(got['target']) == want, got)
+check('⑫ control: "올빗 세션으로 가 줘" keeps its name (nothing would be left without it)',
+      (go.asked('올빗 세션으로 가 줘') or {}).get('target') == '올빗')
+check('⑫ control: "이 함수를 utils.py로 옮겨 줘." keeps its words (and the dot of the file name)',
+      (go.asked('이 함수를 utils.py로 옮겨 줘.') or {}).get('target') == '이 함수를 utils.py')
+for spoken in ('네, 맞아요.', '응, 맞아.', '예, 맞습니다.', '네네', '맞아요, 여기예요.'):
+    check('⑫ "%s" is a yes' % spoken, bool(go.YES.match(go.plain(spoken))))
+check('⑫ control: "네 테스트 돌려 줘" is not a yes (work for the session)', not go.YES.match(go.plain('네 테스트 돌려 줘')))
+check('⑫ "아니야, 루미 위젯으로 가 줘." is a no with a place after it',
+      bool(go.NO.match(go.plain('아니야, 루미 위젯으로 가 줘.'))))
+for spoken, want in (('2번.', 2), ('이 번', 2), ('2번이요', 2), ('두 번째요.', 2), ('둘째', 2), ('셋', 3)):
+    check('⑫ the answer "%s" picks %d' % (spoken, want), go.number_of(go.plain(spoken), bare=True) == want)
+check('⑫ control: a bare "셋" is not a place in a move (only as an answer to a numbered list)',
+      go.number_of('셋') is None)
+
+set_tree('D1')
+for surface_id in ('D1', 'D2', 'B1', 'C1'):
+    go.forget(store, surface_id)
+reset_logs()
+reply = say('음, 루미 위젯으로 가 줘.')
+check('⑫ through the prompt hook: "음, 루미 위젯으로 가 줘." moves to 루미 위젯 at once (no question)',
+      moves() == [['select-workspace', '--workspace', 'WB']] and '맞나요' not in reply['reason'], (moves(), reply))
+reset_logs()
+reply = say('삼 번으로 가 줘.')
+check('⑫ "삼 번으로 가 줘." moves to the third workspace', moves() == [['select-workspace', '--workspace', 'WC']],
+      (moves(), reply))
+reset_logs()
+say('디스크 정리하던 세션으로 가 줘')
+reply = say('네, 맞아요.', me='D2')
+check('⑫ "네, 맞아요." answers the confirmation', reply and '좋아요' in reply['reason'] and go.pending(store, 'D2') is None,
+      reply)
+reset_logs()
+say('위젯 세션으로 가')
+reply = say('이 번.')
+check('⑫ "이 번." (2번 as dictated) picks the second one', ['select-workspace', '--workspace', 'WC'] in moves(),
+      (moves(), reply))
+reset_logs()
+check('⑫ control: "이 함수를 utils로 옮겨 줘." still reaches the model, nothing moves',
+      say('이 함수를 utils로 옮겨 줘.') is None and moves() == [])
+
+# ⑬ heard on a Bluetooth earphone: a lead-in while it wakes, stopped when it is gone or someone starts to talk,
+# a queued reading waits for the microphone, a stuck engine cannot hold the voice; with a fake earphone and microphone
+import contextlib  # noqa: E402
+import io  # noqa: E402
+from harness import audio  # noqa: E402
+
+EARPHONE = {'id': 90, 'name': 'QCY-T13 ANC', 'transport': 'bluetooth'}
+SPEAKERS = {'id': 70, 'name': 'MacBook Pro 스피커', 'transport': 'built-in'}
+BT_DIR = WORK / 'bt'
+BT_DIR.mkdir(exist_ok=True)
+FAKE_SAY = BT_DIR / 'say'
+FAKE_SAY.write_text('''#!/usr/bin/env python3
+import json, os, sys, time
+if sys.argv[1:] == ['-v', '?']:
+    sys.exit(0)
+text = sys.stdin.read()
+log = os.environ['FAKE_ENGINE_LOG']
+with open(log, 'a') as out:
+    out.write(json.dumps({'event': 'start', 'argv': sys.argv[1:], 'text': text, 't': time.time()}) + '\\n')
+time.sleep(float(os.environ.get('FAKE_ENGINE_SLEEP') or 0))
+with open(log, 'a') as out:
+    out.write(json.dumps({'event': 'end', 'text': text, 't': time.time()}) + '\\n')
+''')
+FAKE_SAY.chmod(0o755)
+VOICE_HOME = WORK / 'bt-home'
+VOICE_HOME.mkdir(exist_ok=True)
+
+
+class Probe:
+    """A fake earphone and microphone: [(seconds from the start, value)] for the output and for the recorders."""
+
+    def __init__(self, outputs, recorders=((0, set()),)):
+        self.start, self.outputs, self.recorders = time.time(), list(outputs), recorders
+
+    def _at(self, timeline):
+        now, value = time.time() - self.start, timeline[0][1]
+        for at, then in timeline:
+            if now >= at:
+                value = then
+        return value
+
+    def device(self, kind='output'):
+        return self._at(self.outputs)
+
+    def recording(self):
+        return None if self.recorders is None else set(self._at(self.recorders))
+
+    wireless = staticmethod(audio.wireless)
+
+
+def read_with(probe, text='안녕하세요. 답을 읽습니다.', engine=FAKE_SAY, sleep=0.0, **request):
+    """_speak as the detached speaker runs it, in-process: (what the engine got and finished, the note, seconds)."""
+    reset_logs()
+    os.environ['FAKE_ENGINE_LOG'] = str(ENGINE_LOG)
+    os.environ['FAKE_ENGINE_SLEEP'] = str(sleep)
+    (VOICE_HOME / 'voice').mkdir(exist_ok=True)
+    (VOICE_HOME / 'voice' / ('bt.%d.pid' % os.getpid())).write_text(str(os.getpid()))
+    wanted = dict({'home': str(VOICE_HOME), 'session': 'bt', 'text': text, 'engine': str(engine), 'korean': False,
+                   'voice': None, 'route': None, 'listening': []}, **request)
+    out, started = io.StringIO(), time.time()
+    with contextlib.redirect_stdout(out):
+        voice._speak(wanted, probe)
+    took = time.time() - started
+    events = [json.loads(l) for l in (ENGINE_LOG.read_text().splitlines() if ENGINE_LOG.exists() else [])]
+    return events, out.getvalue(), took
+
+
+events, note, _ = read_with(Probe([(0, EARPHONE)]), route=EARPHONE)
+check('⑬ on a Bluetooth earphone the reading starts with %d ms of silence (say [[slnc]]) so the first words are '
+      'not lost while it wakes' % voice.LEAD_MS, events and events[0]['text'].startswith('[[slnc %d]]' % voice.LEAD_MS)
+      and events[0]['text'].endswith('답을 읽습니다.') and events[-1]['event'] == 'end', events)
+events, note, _ = read_with(Probe([(0, SPEAKERS)]), route=SPEAKERS)
+check('⑬ control: on the speakers no lead-in', events and events[0]['text'] == '안녕하세요. 답을 읽습니다.', events)
+events, note, _ = read_with(Probe([(0, EARPHONE)]), engine=ENGINE, route=EARPHONE)
+check('⑬ control: another engine (espeak) gets no say command in its text', events
+      and not events[0]['text'].startswith('[['), events)
+
+events, note, took = read_with(Probe([(0, EARPHONE), (0.6, SPEAKERS)]), sleep=4, route=EARPHONE)
+check('⑬ the earphone taken out while reading (the sound moves to the speakers): the reading stops at once',
+      [e['event'] for e in events] == ['start'] and 'earphone gone' in note and took < 2.5, (events, note, took))
+events, note, took = read_with(Probe([(0, EARPHONE)]), sleep=1, route=EARPHONE)
+check('⑬ control: the earphone stays in: read to its end', [e['event'] for e in events] == ['start', 'end']
+      and not note, (events, note))
+events, note, took = read_with(Probe([(0, SPEAKERS), (0.6, EARPHONE)]), sleep=1.2, route=SPEAKERS)
+check('⑬ control: an earphone put in while reading on the speakers does not stop it',
+      [e['event'] for e in events] == ['start', 'end'], (events, note))
+
+events, note, _ = read_with(Probe([(0, SPEAKERS)]), route=EARPHONE)
+check('⑬ an answer queued for the earphone, which is gone by its turn, is not read out to the room',
+      events == [] and 'earphone it was for (QCY-T13 ANC) is gone' in note, (events, note))
+events, note, _ = read_with(Probe([(0, EARPHONE)]), route=SPEAKERS)
+check('⑬ control: queued on the speakers and an earphone put in since: read, on the earphone (with the lead-in)',
+      events and events[0]['text'].startswith('[[slnc'), events)
+
+events, note, took = read_with(Probe([(0, EARPHONE)], [(0, set()), (0.6, {4242})]), sleep=4, route=EARPHONE)
+check('⑬ a microphone opened while reading (the user starts a command with /voice): the reading stops',
+      [e['event'] for e in events] == ['start'] and 'microphone opened' in note and took < 2.5, (events, note, took))
+events, note, took = read_with(Probe([(0, EARPHONE)], [(0, {4242})]), sleep=1, route=EARPHONE, listening=[4242])
+check('⑬ control: a microphone already open when the answer came (a call, an always-on app) does not stop it',
+      [e['event'] for e in events] == ['start', 'end'], (events, note))
+events, note, took = read_with(Probe([(0, EARPHONE)], [(0, {777}), (1.0, set())]), route=EARPHONE)
+started_after = (events[0]['t'] - (time.time() - took)) if events else None
+check('⑬ a queued reading waits while someone talks, and starts once the microphone closes',
+      [e['event'] for e in events] == ['start', 'end'] and started_after is not None and started_after >= 0.9,
+      (events, started_after))
+mine = VOICE_HOME / 'voice' / ('bt.%d.pid' % os.getpid())
+mine.write_text('1')
+check('⑬ … and a microphone that stays open is not talked over (not read)',
+      voice._wait_for_mic(Probe([(0, EARPHONE)], [(0, {777})]), [], mine, wait=1) is False)
+mine.unlink()
+
+events, note, took = read_with(Probe([(0, SPEAKERS)]), sleep=30, route=SPEAKERS, seconds=1)
+check('⑬ an engine that does not end in its time (say stuck on a device that went away) is stopped, so the '
+      'one-voice lock is freed', 'stuck' in note and took < 4, (note, took))
+check('⑬ … the time allowed grows with the text (20 s + 0.25 s a character)', voice.limit('가' * 400) == 120)
+events, note, _ = read_with(Probe([(0, None)], None), sleep=0.2)
+check('⑬ control: where nothing can be read (Linux, an old macOS) it reads as before',
+      [e['event'] for e in events] == ['start', 'end'] and events[0]['text'] == '안녕하세요. 답을 읽습니다.', events)
+
+captured = []
+real_popen = voice.subprocess.Popen
+
+
+class Catch:
+    def __init__(self, argv, **kwargs):
+        captured.append(json.loads(argv[-1]))
+        self.pid = 999999
+
+
+voice.subprocess.Popen = Catch
+real_audio = voice.audio
+voice.audio = Probe([(0, EARPHONE)], [(0, {31})])
+try:
+    voice.spawn(VOICE_HOME, {'session': 'carry', 'text': '안녕', 'engine': str(FAKE_SAY), 'korean': True})
+finally:
+    voice.subprocess.Popen = real_popen
+    voice.audio = real_audio
+for leftover in (VOICE_HOME / 'voice').glob('carry.*.pid'):
+    leftover.unlink()
+check('⑬ an answer carries where it was going and who had the microphone when it came',
+      captured and captured[0].get('route') == EARPHONE and captured[0].get('listening') == [31], captured)
+
+if sys.platform == 'darwin':
+    heard_on = audio.device('output')
+    check('⑬ real: this Mac\'s output is read (%s, %s)' % ((heard_on or {}).get('name'), (heard_on or {}).get('transport')),
+          bool(heard_on and heard_on.get('name') and heard_on.get('transport')), heard_on)
+    check('⑬ real: who has the microphone is read (Core Audio process objects)', isinstance(audio.recording(), set))
+    import shutil as _shutil  # noqa: E402
+    say_path = _shutil.which('say')
+    yuna = voice.pick(say_path, True) if say_path else None
+    if yuna:
+        plain_file, lead_file = WORK / 'plain.aiff', WORK / 'lead.aiff'
+        subprocess.run([say_path, '-v', yuna, '-o', str(plain_file)], input='안녕하세요'.encode(), check=True)
+        subprocess.run([say_path, '-v', yuna, '-o', str(lead_file)],
+                       input=('[[slnc %d]]안녕하세요' % voice.LEAD_MS).encode(), check=True)
+
+        def seconds_of(path):
+            info = subprocess.run(['afinfo', str(path)], capture_output=True, text=True).stdout
+            return float(next(l for l in info.splitlines() if 'duration' in l).split(':')[1].split()[0])
+        added = seconds_of(lead_file) - seconds_of(plain_file)
+        check('⑬ real: macOS say with %s honors the lead-in (adds %.2f s, reads no command aloud)' % (yuna, added),
+              0.45 <= added <= 1.0, added)
 
 store.close()
 fresh.close()
