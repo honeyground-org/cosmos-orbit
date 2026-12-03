@@ -229,6 +229,7 @@ def main():
     row = continuity.record_checkpoint(store, tid, 'Write tests/test_mod.py for main()', notes='mod.py extracted; app.py still imports nothing', files=['mod.py'])
     check('checkpoint keeps next, notes, files, tokens and changed paths', row['tokens'] == 210_000 and row['files'][0]['path'] == 'mod.py' and 'mod.py' in row['changed'], row)
     check('handoff projection written to the store, not the repo', (store.home / 'runs' / tid / 'handoff.md').is_file() and not (root / 'HANDOFF.md').exists())
+    continuity.set_handoff_mode(store, 'tell')         # auto is the default now; this is the telling it falls back to
     told = attach.handle(store, 'stop', dict(pay, stop_hook_active=True, last_assistant_message='checkpoint saved'), 'claude')
     check('stop after the checkpoint → message to the user with /clear and /new', told and '/clear' in told.get('systemMessage', '') and '/new' in told['systemMessage'], told)
     check('told once', attach.handle(store, 'stop', dict(pay, stop_hook_active=False, last_assistant_message='ok'), 'claude') is None)

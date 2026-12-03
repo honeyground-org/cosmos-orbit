@@ -599,13 +599,16 @@ Code) or rollout (Codex) and hands the work over to a fresh session at a measure
      ledger when the executor wrote none, the full brief returns after compaction, and the handoff
      is closed: the session is measured again from its compacted size and told again only when it
      grows past the point once more.
-   - **Orbit types it (auto mode, opt-in).** In cmux or tmux something can type into the session's
-     pane. With `cosmos-orbit context auto`, your next request after the checkpoint is held back and
+   - **Orbit types it (auto mode, the default).** In cmux or tmux something can type into the session's
+     pane. In auto mode (`cosmos-orbit context auto`), your next request after the checkpoint is held back and
      carried in the ledger, Orbit types `/clear` and one fixed line into the pane, and the fresh
      session takes the task over and runs that request from its brief: nothing to retype. A
      question is still answered in place (it needs the answer you just read); the next request
      hands off. Claude Code and Codex, only in cmux or tmux; elsewhere Orbit tells you, as above.
-     `cosmos-orbit context tell` goes back to telling.
+     `cosmos-orbit context tell` goes back to telling. A session that stops at its handoff with work left is
+     not left waiting: the fresh context starts by itself once its answer has been read. When it waits for your
+     answer to a question asked earlier, the handoff notice names that question, so a stop is never just
+     "type /clear to continue".
 
      **Background handoff in Claude Code (optional mod, measured 2026-11-05).** With Orbit's mod loaded, Claude
      Code clears the session and submits the carry line itself, through its own API: nothing is typed into the
@@ -807,7 +810,7 @@ The handoff point follows the same three scopes as the on/off switch:
 | One host (Claude Code or Codex) | `cosmos-orbit context 300k --host codex` | `cosmos-orbit context off --host codex` | `cosmos-orbit context` |
 | One project | `cosmos-orbit context 250k` | `cosmos-orbit context off` | `cosmos-orbit context` |
 | One terminal session | `export ORBIT_HANDOFF_AT=250k` | `export ORBIT_HANDOFF_AT=off` | `cosmos-orbit context` |
-| Who types `/clear` | `cosmos-orbit context auto` (cmux, tmux) | `cosmos-orbit context tell` (default) | `cosmos-orbit context` |
+| Who types `/clear` | `cosmos-orbit context auto` (default; cmux, tmux) | `cosmos-orbit context tell` | `cosmos-orbit context` |
 
 Each host has its own built-in point: **Claude Code 300k, Codex 250k**. Precedence: terminal → project →
 host → every project → the host's built-in point. A Codex session is further capped at 80% of the window

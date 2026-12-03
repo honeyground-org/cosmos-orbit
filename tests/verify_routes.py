@@ -982,6 +982,8 @@ check('StopFailure (the turn ended on it): kimi marked and the task\'s panes tol
 
 print('⑮ a switch is one pick: the permission mode goes with it, a failed typing says why, a pick is never a prompt')
 s15 = Store(base / 'home-natural')
+from harness import continuity as _continuity15  # noqa: E402
+_continuity15.set_handoff_mode(s15, 'tell')   # these checks predate auto as the default handoff mode
 repo15 = make_repo(base, 'natural-repo')
 attach.set_switch(s15, 'on', repo15)
 routes.add(s15, 'kimi', 'https://ollama.com', 'kimi-k3.1-pro', 'env:ROUTES_TEST_KEY', 'Kimi K3.1 Pro on Ollama cloud')
