@@ -130,8 +130,10 @@ def main(argv=None):
     shell_cmd.add_argument('--install', action='store_true', help='Write it under the Orbit home and source it from '
                            '~/.zshrc or ~/.bashrc (the old file is kept beside it)')
     shell_cmd.add_argument('--uninstall', action='store_true', help='Remove that block from the startup file')
-    voice_cmd = sub.add_parser('voice', help='Answers read aloud at the end of each turn: on | off | reset | status | '
-                                              'stop | say TEXT [--session [ID] | --global] [--voice NAME] [--sentences N]')
+    voice_cmd = sub.add_parser('voice', help='Events said aloud while Claude Code\'s /voice is on (done, waiting for '
+                                              'you, stopped by an error, a move): on | off (override /voice) | reset '
+                                              '(follow /voice again) | status | stop | say TEXT [--session [ID] | --global] '
+                                              '[--voice NAME] [--sentences N]')
     voice_cmd.add_argument('action', nargs='?', choices=('on', 'off', 'reset', 'status', 'stop', 'say'))
     voice_cmd.add_argument('text', nargs='?', help='say: the words to read now')
     voice_cmd.add_argument('--session', nargs='?', const='', default=None, metavar='ID',

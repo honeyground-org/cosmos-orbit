@@ -1,13 +1,18 @@
-"""Answers read aloud: when a session's turn ends, the start of its answer is spoken.
+"""Events said aloud, one line each: a session is done, waits for your answer, or stopped by an error; a move.
 
 The user, 2026-12-03: "응답을 TTS로 해서 말로 들을 수 있도록 하는 기능은 없을까? 이것을 올빗에 넣고 싶어.", then "이것은
-올빗을 설치해서 사용을 하면 바로 tts까지 자동으로 되어야 하는 기능이야." On from the install, nothing to turn on
-("cosmos-orbit voice off" turns it off). At the end of a turn (the Stop hook, when Orbit lets the turn end):
-  - the session you are looking at (in cmux: the pane the keyboard is in; outside cmux, always) reads the start of its
-    answer: code, tables, links and paths left out, the first few sentences (built in 3);
-  - any other session says one line instead: "<its workspace> 세션이 답을 마쳤어요" (the pane's title too when its
-    workspace has several, "옆 칸의 …" for another pane of the workspace you are in) — the name to say to move there
-    (go.py);
+올빗을 설치해서 사용을 하면 바로 tts까지 자동으로 되어야 하는 기능이야.", then "듣는 것은 훅에서 이벤트가 있을때 음성 모드가
+되어 있느냐가 중요한거 같아. 따라서 /voice 모드를 해 놓는다고 하면 바로 올빗의 음성 모드가 온이 되어 음성으로 듣게 될 수 있으면
+될거 같아." Nothing to turn on in Orbit: it speaks while Claude Code's /voice is on, read when each event happens
+(claude_voice), so turning /voice on or off is heard from the next event in every session; /voice off, or never
+turned on, says nothing. "cosmos-orbit voice on|off" (a session, ORBIT_VOICE, --global) overrides it, "voice reset"
+follows /voice again. At the end of a turn (the Stop hook, when Orbit lets the turn end):
+  - the session you are looking at (in cmux: the pane the keyboard is in; outside cmux, always) says it is done and
+    its conclusion, or, when the answer ends with a question to you, the question (headline); code, tables, links
+    and paths are never read;
+  - any other session says one line: "<its workspace> 세션이 끝났어요" or "… 답을 기다려요. <the question>" (the pane's
+    title too when its workspace has several, "옆 칸의 …" for another pane of the workspace you are in) — the name to
+    say to move there (go.py);
   - one voice at a time: speakers queue on one lock, so sessions that finish together are heard one after another;
   - new input in a session stops what that session was reading, and "cosmos-orbit voice stop" stops everything.
 Spoken only from the host's own hook process (cli.py "hook"), never from attach.handle called in-process, so a test
@@ -43,7 +48,10 @@ from . import audio
 SECTION = 'voice'
 ENV = 'ORBIT_VOICE'
 SESSION_KEY = 'voice_session:'
-BUILT_IN = {'mode': 'on', 'sentences': 3}       # on from the install (the user, 2026-12-03)
+BUILT_IN = {'mode': 'off', 'sentences': 3}      # when neither Orbit nor Claude Code's /voice says: not listening
+CLAUDE_VOICE = 'claude /voice'
+POLICY_FILES = (Path('/Library/Application Support/ClaudeCode/managed-settings.json'),
+                Path('/etc/claude-code/managed-settings.json'))
 MAX_CHARS = 400
 KOREAN_VOICE = 'Yuna'
 HANGUL = re.compile(r'[가-힣]')
@@ -78,8 +86,45 @@ def engine(environ=None):
     return None
 
 
-def effective(store, session=None, environ=None, data=None):
-    """Whether answers are read here, where that comes from, the voice, the sentences and the engine."""
+def _voice_setting(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    section = data.get('voice')
+    value = section.get('enabled') if isinstance(section, dict) else None
+    if value is None:
+        value = data.get('voiceEnabled')
+    return value if isinstance(value, bool) else None
+
+
+def claude_voice(environ=None, cwd=None):
+    """Claude Code's /voice as Claude Code reads it: (True, False or None, the file that said so).
+
+    /voice writes the user's settings (Claude Code 2.1.335, read from its code: on writes {"voiceEnabled": true,
+    "voice": {"enabled": true, "mode": "hold"|"tap"}}, off writes both false) and reads voice.enabled, else
+    voiceEnabled. A project's .claude/settings.local.json, then .claude/settings.json, overrides the user's (/voice
+    then answers "turned on/off by … in this project"), and a managed policy that turns it off wins. Read again at
+    every event, so a /voice turned on or off is heard from the next one."""
+    env = os.environ if environ is None else environ
+    for path in POLICY_FILES:
+        if _voice_setting(path) is False:
+            return False, str(path)
+    project = env.get('CLAUDE_PROJECT_DIR') or cwd
+    config = Path(env.get('CLAUDE_CONFIG_DIR') or Path(env.get('HOME') or Path.home()) / '.claude').expanduser()
+    places = [Path(project) / '.claude' / name for name in ('settings.local.json', 'settings.json')] if project else []
+    for path in places + [config / 'settings.json']:
+        value = _voice_setting(path)
+        if value is not None:
+            return value, str(path)
+    return None, None
+
+
+def effective(store, session=None, environ=None, data=None, cwd=None):
+    """Whether events are said here, where that comes from (a session's own, ORBIT_VOICE, Orbit's --global, Claude
+    Code's /voice, built in), the voice, the sentences and the engine."""
     env = os.environ if environ is None else environ
     if data is None:
         from .continuity import read_settings
@@ -87,11 +132,14 @@ def effective(store, session=None, environ=None, data=None):
     section = (data or {}).get(SECTION)
     section = section if isinstance(section, dict) else {}
     own = mode_value(store.preference(SESSION_KEY + session)) if session else None
+    heard, said_by = claude_voice(env, cwd)
     for value, source in ((own, 'session'), (mode_value(env.get(ENV)), 'environment'),
-                          (mode_value(section.get('mode')), 'global'), (BUILT_IN['mode'], 'built-in')):
+                          (mode_value(section.get('mode')), 'global'),
+                          ({True: 'on', False: 'off'}.get(heard), CLAUDE_VOICE), (BUILT_IN['mode'], 'built-in')):
         if value:
             break
-    return {'mode': value, 'mode_source': source, 'voice': str(section.get('voice') or '').strip() or None,
+    return {'mode': value, 'mode_source': source, 'claude_voice': {True: 'on', False: 'off'}.get(heard, 'unset'),
+            'claude_voice_file': said_by, 'voice': str(section.get('voice') or '').strip() or None,
             'sentences': sentences_value(section.get('sentences')) or BUILT_IN['sentences'], 'engine': engine(env)}
 
 
@@ -184,7 +232,7 @@ def utterance(store, payload, host, environ=None, run=None):
     """What a finished turn says, or None: {'session', 'text', 'engine', 'korean', 'voice'}."""
     env = os.environ if environ is None else environ
     session = payload.get('session_id')
-    settings = effective(store, session, env)
+    settings = effective(store, session, env, cwd=payload.get('cwd'))
     if settings['mode'] != 'on' or not settings['engine']:
         return None
     if _exec_run(host, payload, env):
@@ -238,7 +286,7 @@ def headline(said):
 def hook_failure(store, payload, host, environ=None, run=None):
     """A session stopped by an error (Claude Code's StopFailure): one line, wherever you are looking. Returns the pid."""
     env = os.environ if environ is None else environ
-    settings = effective(store, payload.get('session_id'), env)
+    settings = effective(store, payload.get('session_id'), env, cwd=payload.get('cwd'))
     if settings['mode'] != 'on' or not settings['engine'] or _exec_run(host, payload, env):
         return None
     seen = where(env, run, payload.get('cwd'))
@@ -457,7 +505,7 @@ def hook_prompt(store, payload):
 
 
 def announce(store, text, session=None, environ=None):
-    """Say one line now (a move, go.py) when answers are read aloud here; returns the pid or None."""
+    """Say one line now (a move, go.py) when events are said here; returns the pid or None."""
     env = os.environ if environ is None else environ
     settings = effective(store, session, env)
     if settings['mode'] != 'on' or not settings['engine'] or not text:
@@ -507,7 +555,7 @@ def configure(store, scope, session=None, mode=None, voice=None, sentences=None,
 
 
 def view(store, session=None, how=None, changed=None):
-    result = dict(effective(store, session), session=session, session_from=how)
+    result = dict(effective(store, session, cwd=os.getcwd()), session=session, session_from=how)
     heard_on = audio.device('output')
     if heard_on:
         result['heard_on'] = heard_on                  # where answers are heard now: the earphone, the speakers…
