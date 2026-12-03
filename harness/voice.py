@@ -1005,6 +1005,73 @@ def view(store, session=None, how=None, changed=None):
     return result
 
 
+TRY_LINE = '%d번 목소리예요. 루미 위젯 세션이 답을 기다려요. 92번 PR을 머지할까요?'
+
+
+def voice_list(store):
+    """`cosmos-orbit voice voices`: the voices of the engine that reads now, numbered, the one in use marked."""
+    tts = _tts(store)
+    if tts:
+        listed = tts.get('voices') or ([tts['voice']] if tts.get('voice') else [])
+        engine_name, current = tts['name'], tts.get('voice')
+    else:
+        path = engine()
+        listed = [name.split(' (')[0] for name, locale in voices(path or '') if locale.lower().startswith('ko')]
+        engine_name = 'say'
+        chosen = pick(path, True, effective(store)['voice']) if path else None
+        current = (chosen or '').split(' (')[0] or None
+    rows = [{'number': n, 'voice': name, 'current': name == current} for n, name in enumerate(listed, 1)]
+    if tts and tts['name'] == 'supertonic':
+        for row in rows:
+            row['kind'] = 'female' if row['voice'].startswith('F') else 'male' if row['voice'].startswith('M') else None
+    return {'engine': engine_name, 'voice': current, 'voices': rows,
+            'try': 'cosmos-orbit voice try 3 (or "2 7"; none: all of them in turn)',
+            'choose': 'cosmos-orbit voice --voice 3 --global'}
+
+
+def voice_text(listing):
+    """`voice voices` for a person: one voice a line, the one in use starred."""
+    kinds = {'female': '여성', 'male': '남성'}
+    lines = ['%s 목소리 (지금: %s)' % (listing['engine'], listing['voice'] or '기본')]
+    for row in listing['voices']:
+        lines.append(' %s %2d  %-4s %s' % ('*' if row['current'] else ' ', row['number'], row['voice'],
+                                          kinds.get(row.get('kind'), '')))
+    lines.append('들어 보기: cosmos-orbit voice try 3   (여러 개: "2 7", 전부: 숫자 없이)')
+    lines.append('고르기:    cosmos-orbit voice --voice 3 --global')
+    return '\n'.join(line.rstrip() for line in lines)
+
+
+def try_voices(store, picks=None, text=None, wait=60.0):
+    """`cosmos-orbit voice try [N|NAME …]`: one line in each voice asked for (none: every voice), one after another."""
+    listing = voice_list(store)
+    rows = listing['voices']
+    wanted = [p for p in re.split(r'[\s,]+', str(picks or '').strip()) if p]
+    chosen = []
+    for one in wanted or [str(row['number']) for row in rows]:
+        row = next((r for r in rows if str(r['number']) == one or r['voice'].lower() == one.lower()), None)
+        if not row:
+            raise ValueError('%s has no voice %s; its voices: %s' % (listing['engine'], one, ', '.join(
+                '%d %s' % (r['number'], r['voice']) for r in rows)))
+        chosen.append(row)
+    played = []
+    for row in chosen:
+        line = text or TRY_LINE % row['number']
+        pid = say_now(store, line, row['voice'])['pid']
+        deadline = time.time() + wait
+        while time.time() < deadline:                  # one at a time, in the order asked
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0]:     # our own speaker: reaped once it is done
+                    break
+            except ChildProcessError:
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    break
+            time.sleep(0.1)
+        played.append({'number': row['number'], 'voice': row['voice'], 'said': line})
+    return {'engine': listing['engine'], 'played': played, 'choose': listing['choose']}
+
+
 def say_now(store, text, voice=None):
     """cosmos-orbit voice say TEXT: read it now, queued like an answer (a check of the voice and the engine)."""
     path = engine()

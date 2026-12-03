@@ -181,6 +181,8 @@ def voice_named(name, spec, wanted):
     listed = [str(v) for v in spec.get('voices') or []]
     if not wanted or not listed:
         return wanted
+    if wanted.isdigit() and 1 <= int(wanted) <= len(listed):
+        return listed[int(wanted) - 1]                 # its number in `voice voices`
     for one in listed:
         if one.lower() == wanted.lower():
             return one

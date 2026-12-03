@@ -161,10 +161,11 @@ def main(argv=None):
                                               '"올빗 듣기 홀드로"); "hotkey on [--key K]|off|status" the shortcut that '
                                               'calls it (macOS)')
     voice_cmd.add_argument('action', nargs='?', choices=('on', 'off', 'auto', 'reset', 'status', 'stop', 'say', 'engines',
-                                                         'install', 'use', 'remove', 'claude', 'listen', 'hotkey'))
+                                                         'install', 'use', 'remove', 'claude', 'listen', 'hotkey', 'voices', 'try'))
     voice_cmd.add_argument('text', nargs='?', help='say: the words to read now; install, use, remove: the engine; '
                            'claude: hold, tap, on or off (none: how Claude Code\'s /voice is set); listen: hold or '
-                           'listen; hotkey: on, off, status (run: the login item itself)')
+                           'listen; hotkey: on, off, status (run: the login item itself); try: the voices to hear, by number or '
+                           'name ("3", "2 7"; none: all, see voices)')
     voice_cmd.add_argument('--key', help='hotkey on: the shortcut, keys joined by + (built in ctrl+shift+space)')
     voice_cmd.add_argument('--allow-remote', action='store_true', help='install or use an engine that sends what it '
                            'reads out of this machine (edge)')
@@ -1042,6 +1043,11 @@ def main(argv=None):
                     raise ValueError('cosmos-orbit voice hotkey on [--key K] | off | status')
             elif args.action == 'stop':
                 result = {'stopped': voice.stop(store.home, session if args.session is not None else None)}
+            elif args.action == 'voices':
+                print(voice.voice_text(voice.voice_list(store)))
+                return 0
+            elif args.action == 'try':
+                result = voice.try_voices(store, args.text)
             elif args.action == 'say':
                 if not args.text:
                     raise ValueError('cosmos-orbit voice say "TEXT"')

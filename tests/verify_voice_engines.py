@@ -20,7 +20,8 @@ engine, a fake listening engine, a fake player and a fake say; nothing is said a
 ⑩ listening: a listening engine writes what was said; one that fails says so
 ⑪ the voice is the reading engine's: --voice sets that engine's voice from its own list (any case; another is refused,
    naming the list), status shows it, the real Stop hook reads with it, voice say --voice tries one for a line, ""
-   goes back to its own; control: with say reading, --voice sets say's voice
+   goes back to its own; voice voices lists them by number, voice try N… reads one line in each in order, --voice
+   takes the number; control: with say reading, --voice sets say's voice
 """
 import json
 import os
@@ -227,6 +228,22 @@ got = events(2)
 check('⑪ voice say --voice tries another voice for one line and leaves the setting', done.returncode == 0
       and json.loads(done.stdout).get('voice') == 'V1' and [e['voice'] for e in got if e['who'] == 'tts'] == ['V1']
       and section()['engines']['fake'].get('voice') == 'V3', (done.stdout + done.stderr, got))
+done = cli('voices')
+check('⑪ voice voices lists the reading engine\'s voices by number, the one in use starred', done.returncode == 0
+      and ' 1  V1' in done.stdout and '*  2  V3' in done.stdout and 'voice try 3' in done.stdout,
+      done.stdout + done.stderr)
+reset()
+done = cli('try', '1 2')
+got = events(4)
+check('⑪ voice try 1 2 reads a line in each, in that order, and leaves the setting', done.returncode == 0
+      and [(e['voice'], e['text'][:2]) for e in got if e['who'] == 'tts'] == [('V1', '1번'), ('V3', '2번')]
+      and section()['engines']['fake'].get('voice') == 'V3', (done.stdout + done.stderr, got))
+done = cli('try', '9')
+check('⑪ voice try of a number it does not have is refused, listing them', done.returncode != 0
+      and '1 V1, 2 V3' in done.stdout + done.stderr, done.stdout + done.stderr)
+done = cli('--voice', '1')
+check('⑪ --voice takes its number too (1 = V1)', done.returncode == 0
+      and section()['engines']['fake'].get('voice') == 'V1', section())
 done = cli('--voice', '')
 check('⑪ "" removes the voice it was given, the engine\'s other keys kept', done.returncode == 0
       and 'voice' not in section()['engines']['fake'] and section()['engines']['fake'].get('speak'), section())
