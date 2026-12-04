@@ -157,16 +157,18 @@ def main(argv=None):
                                               '[--voice NAME] [--sentences N] [--allow-remote]. "claude tap|hold|off|on" '
                                               'sets Claude Code\'s own /voice (what you say) as "/voice tap|hold|off" '
                                               'does, also said as "보이스 탭으로", "보이스 홀드로", "클로드 보이스 꺼". '
-                                              '"listen hold|listen" sets how Orbit\'s own listening ends (also said: '
+                                              '"listen auto|hold|listen|continuous" sets how Orbit\'s own listening '
+                                              'is called by the shortcut (auto, built in: a tap listens once, held '
+                                              'listens while held, two taps start the conversation; also said: '
                                               '"올빗 듣기 홀드로"); "hotkey on [--key K]|off|status" the shortcut that '
                                               'calls it (macOS)')
     voice_cmd.add_argument('action', nargs='?', choices=('on', 'off', 'auto', 'reset', 'status', 'stop', 'say', 'engines',
                                                          'install', 'use', 'remove', 'claude', 'listen', 'hotkey', 'voices', 'try'))
     voice_cmd.add_argument('text', nargs='?', help='say: the words to read now; install, use, remove: the engine; '
-                           'claude: hold, tap, on or off (none: how Claude Code\'s /voice is set); listen: hold or '
-                           'listen; hotkey: on, off, status (run: the login item itself); try: the voices to hear, by number or '
+                           'claude: hold, tap, on or off (none: how Claude Code\'s /voice is set); listen: auto, hold, '
+                           'listen or continuous; hotkey: on, off, status (run: the login item itself); try: the voices to hear, by number or '
                            'name ("3", "2 7"; none: all, see voices)')
-    voice_cmd.add_argument('--key', help='hotkey on: the shortcut, keys joined by + (built in ctrl+shift+space)')
+    voice_cmd.add_argument('--key', help='hotkey on: the shortcut, keys joined by + (built in option+space)')
     voice_cmd.add_argument('--allow-remote', action='store_true', help='install or use an engine that sends what it '
                            'reads out of this machine (edge)')
     voice_cmd.add_argument('--session', nargs='?', const='', default=None, metavar='ID',
@@ -182,7 +184,8 @@ def main(argv=None):
                                                'then move to the session named or send it to the Claude Code or Codex '
                                                'pane the keyboard is in, and say what was done')
     listen_cmd.add_argument('--how', choices=('hold', 'listen', 'continuous'), help='built in: cosmos-orbit voice '
-                            'listen; continuous: on until stopped (Enter, --stop, or say "그만 들어")')
+                            'listen (auto is listen here: there is no press to time); continuous: on until stopped '
+                            '(Enter, --stop, or say "그만 들어")')
     listen_cmd.add_argument('--stop', action='store_true', help='end every listening now (a continuous one too)')
     listen_cmd.add_argument('--english', action='store_true', help='written down as English (built in: Korean)')
     listen_cmd.add_argument('--from-hotkey', action='store_true', help=argparse.SUPPRESS)
@@ -980,6 +983,7 @@ def main(argv=None):
                 result = {'asked_to_end': listen.stop_all(store.home)}
             else:
                 how = args.how or listen.how_now(store)
+                how = 'listen' if how == 'auto' else how
                 stopped = None if args.from_hotkey or how == 'listen' else listen.from_terminal_stop()
                 if stopped is not None:
                     print('듣고 있어요. 끝내려면 Enter (listening; press Enter to end)', file=sys.stderr, flush=True)
@@ -1024,12 +1028,12 @@ def main(argv=None):
                 from . import listen
                 if args.text:
                     how = listen.how_value(args.text)
-                    if how not in listen.HOWS:
-                        raise ValueError('cosmos-orbit voice listen hold|listen|continuous')
+                    if how not in listen.SHORTCUT_HOWS:
+                        raise ValueError('cosmos-orbit voice listen auto|hold|listen|continuous')
                     result = voice.set_listen(store, how)
                     result['said'] = voice.SAID_ON_LISTEN[how]
                 else:
-                    result = {'listen': listen.how_now(store), 'set': 'cosmos-orbit voice listen hold|listen (or say '
+                    result = {'listen': listen.how_now(store), 'set': 'cosmos-orbit voice listen auto|hold|listen|continuous (or say '
                                                                       '"올빗 듣기 홀드로")'}
             elif args.action == 'hotkey':
                 from . import hotkey

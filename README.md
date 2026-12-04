@@ -1205,15 +1205,31 @@ What was done is said in a few words, unless Orbit's voice is off. A short sound
 closing. Nothing heard is not written down at all (Whisper writes "시청해 주셔서 감사합니다" for a quiet room).
 
 ```bash
-cosmos-orbit voice hotkey on                 # a login item: ctrl+shift+space anywhere calls it (--key option+cmd+f19, …)
+cosmos-orbit voice hotkey on                 # a login item: option+space anywhere calls it (--key option+cmd+f19, …)
+cosmos-orbit voice listen auto               # built in: the press chooses (below)
 cosmos-orbit voice listen hold               # hold: heard while the keys are held (a short tap listens on as listen)
-cosmos-orbit voice listen listen             # listen (built in): one press, heard until the words end; press again to stop
+cosmos-orbit voice listen listen             # listen: one press, heard until the words end; press again to stop
+cosmos-orbit voice listen continuous         # continuous: one press starts the conversation, the next ends it
 cosmos-orbit voice hotkey status | off
 ```
 
-The way it listens is also said, to any session: "올빗 듣기 홀드로", "듣기 방식 리슨으로". It goes no further than Orbit and
-applies from the next press. The shortcut is registered with macOS's own hot keys: no Accessibility or Input Monitoring
-permission, nothing else typed is seen; another app already using the keys is reported by `voice hotkey status`.
+Two keys, option+space (ctrl+space is macOS's input source switch, cmd+space is Spotlight). Built in, the press
+chooses how to listen, so nothing has to be set first:
+
+| Press | What it does |
+|---|---|
+| a short tap | listens once: the words, then a quiet moment, and they are sent |
+| held | listens while held; letting go sends the words |
+| two taps | the conversation: each stretch of words is sent, until one more press or "그만 들어" |
+| a press while it listens | ends it now (the words said so far are sent) |
+
+A tap is timed on the keys (shorter than 0.4 s), not by the sound recorded, and every press starts listening at once,
+so no word is lost while it is decided; the second tap of a double tap (within 0.5 s) cancels the first one's
+listening, with nothing written down or sent. The way it listens is also said, to any session: "올빗 듣기 자동으로",
+"올빗 듣기 홀드로", "듣기 방식 리슨으로". It goes no further than Orbit and applies from the next press. Keys another app
+already holds are not taken: `voice hotkey status` says so, and Orbit says it aloud, since a login item started at
+login has no terminal. The shortcut is registered with macOS's own hot keys: no Accessibility or Input Monitoring
+permission, nothing else typed is seen.
 Checked by `tests/verify_listen.py` (fake sound levels, engine and cmux; `ORBIT_LISTEN_REAL=1` presses a real shortcut
 through System Events and sees the listening it starts).
 

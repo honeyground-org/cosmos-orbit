@@ -40,7 +40,8 @@ import wave
 RATE = 16000
 STEP = 0.05                     # seconds of sound per level reading
 HOWS = ('hold', 'listen', 'continuous')
-BUILT_IN_HOW = 'listen'
+SHORTCUT_HOWS = ('auto',) + HOWS        # auto: the press chooses (hotkey.Trigger); typed or called, it is listen
+BUILT_IN_HOW = 'auto'
 START_WAIT = 8.0                # listen: no words within this long ends it
 QUIET_END = 1.2                 # listen: this long quiet after the words ends it
 MIN_VOICE = 0.3                 # this much voice is words; a click or a breath is shorter
@@ -58,7 +59,7 @@ HANGUL = re.compile(r'[가-힣]')
 def how_value(value):
     value = str(value or '').strip().lower()
     return {'tap': 'listen', '리슨': 'listen', '홀드': 'hold', '대화': 'continuous', '지속': 'continuous',
-            'conversation': 'continuous'}.get(value, value) if value else None
+            'conversation': 'continuous', '자동': 'auto'}.get(value, value) if value else None
 
 
 def level(chunk):
@@ -118,8 +119,11 @@ class Ear:
 
 def record(how, source, stopped=lambda: False, ear=None, started=None):
     """Read the source (byte chunks of STEP seconds) until the turn ends: (pcm, why, ear). why: 'quiet', 'nothing',
-    'limit', 'let go' (hold), 'pressed again' (listen), 'ended' (the source ran out). stopped() is read as events:
-    only its turning true counts, so the tap a hold took as a listen does not also end that listen."""
+    'limit', 'let go' (hold), 'pressed again' (listen), 'cancelled', 'ended' (the source ran out). stopped() is read as
+    events: only its turning true counts, so the tap a hold took as a listen does not also end that listen. What it
+    returns says how, when it is the shortcut's stop file (hotkey.Trigger, timed on the keys): 'tap' (a hold becomes a
+    listen), 'let go' (a hold ends now), 'cancel' (ends, nothing to be done); anything else true: a hold let go within
+    HOLD_TAP of sound listens on, else it ends."""
     ear = ear or Ear(how)
     pcm = bytearray()
     was = False
@@ -128,10 +132,14 @@ def record(how, source, stopped=lambda: False, ear=None, started=None):
             started()
         pcm += chunk
         why = ear.feed(level(chunk))
-        now = bool(stopped())
+        said = stopped()
+        now = bool(said)
         event, was = now and not was, now
+        said = said if isinstance(said, str) else ''
         if not why and event:
-            if ear.how == 'hold' and ear.seconds < HOLD_TAP:
+            if said == 'cancel':
+                why = 'cancelled'
+            elif said == 'tap' or (ear.how == 'hold' and said != 'let go' and ear.seconds < HOLD_TAP):
                 ear.how = 'listen'                       # a tap: listened to until the words end
             elif ear.how == 'hold':
                 why = 'let go'
@@ -197,11 +205,11 @@ def cue(name, play=None):
 
 
 def how_now(store):
-    """How the shortcut listens: the voice section's 'listen' (voice listen hold|listen), else listen."""
+    """How the shortcut listens: the voice section's 'listen' (voice listen auto|hold|listen|continuous), else auto."""
     from .continuity import read_settings
     section = (read_settings(store)[0] or {}).get('voice')
     section = section if isinstance(section, dict) else {}
-    return how_value(section.get('listen')) if how_value(section.get('listen')) in HOWS else BUILT_IN_HOW
+    return how_value(section.get('listen')) if how_value(section.get('listen')) in SHORTCUT_HOWS else BUILT_IN_HOW
 
 
 def stop_file(home, pid=None):
@@ -369,8 +377,10 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
     except Exception:  # noqa: BLE001 - without it the words still go to the clipboard
         pass
     how = how_value(how) or how_now(store)
+    if how == 'auto':
+        how = 'listen'                                  # called, not pressed: nothing to time a tap by
     if how not in HOWS:
-        raise ValueError('How to listen is hold or listen')
+        raise ValueError('How to listen is hold, listen or continuous')
     speak = speak or _speaker(store, env)
     if transcriber is None:
         engine = voice_engines.runner(store, 'stt')
@@ -394,10 +404,14 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
             if not stop.exists():
                 return False
             try:
+                said = stop.read_text().strip()
+            except OSError:
+                said = ''
+            try:
                 stop.unlink()
             except OSError:
                 pass
-            return True
+            return said or True
     if source is None:
         ffmpeg = _ffmpeg(env)
         if not ffmpeg:
@@ -427,8 +441,11 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
                 path.unlink()
             except OSError:
                 pass
-    cue('stop', play)
     result = {'how': how, 'ended': why, 'seconds': round(ear.seconds, 2), 'voice_seconds': round(ear.voice, 2)}
+    if why == 'cancelled':                              # a double tap: the conversation that follows speaks for it
+        return dict(result, did='cancelled', reason='Orbit: cancelled by a second press (a double tap starts the '
+                                                    'conversation); nothing written down or sent.')
+    cue('stop', play)
     if not ear.heard:
         return dict(result, **act(store, '', env, run, speak, typer, copy, spawn))
     folder = Path(tempfile.mkdtemp(prefix='listen.', dir=str(home / 'voice')))
@@ -496,7 +513,7 @@ def converse(store, environ, source, stopped, transcriber, speak, typer=None, co
     thread.start()
     ear, pcm, quiet_left, why, checked, busy = Ear('listen'), bytearray(), 0.0, 'ended', 0, False
     cue('start', play)
-    speak('대화 모드예요. 끝내려면 그만 들어, 라고 하세요.')
+    speak('대화 모드예요. 끝내려면 단축키를 한 번 누르거나, 그만 들어, 라고 하세요.')
     was = False
     try:
         for chunk in source:

@@ -8,7 +8,10 @@ item style process registers ctrl+option+cmd+F19, System Events presses it, and 
    heard in START_WAIT; hold — the release, and a tap shorter than HOLD_TAP listens on as listen does; the cap
 ② the shortcut's press and release (Trigger): hold starts on the press and stops on the release; listen starts on the
    press, the release does nothing, a second press while it records stops it; a press after it ended starts a new
-   one; the stop is the file the listening reads (stop_file), and a listening started by the CLI stops on it
+   one; the stop is the file the listening reads (stop_file), and a listening started by the CLI stops on it; auto
+   (built in): a tap listens once, held listens while held, two taps start the conversation (the tap's listening
+   cancelled, nothing sent), a press ends what listens; controls: two taps far apart, a repeat while held; the stop
+   file's word decides (tap / let go / cancel), timed on the keys, not by the seconds recorded
 ③ what was heard, done: a move moves (nothing typed); "올빗 듣기 홀드로" sets hold for every session (nothing typed);
    "코덱스 멈춰" goes to codex_voice; anything else is typed into the keyboard's pane and sent when it runs Claude Code
    or Codex; controls: a shell pane is not typed into (the words go to the clipboard), a draft refuses the keys
@@ -16,7 +19,8 @@ item style process registers ctrl+option+cmd+F19, System Events presses it, and 
 ④ nothing heard is not written down at all (the engine is not called); what Whisper writes for a short noise
    ("시청해 주셔서 감사합니다") is dropped; no engine chosen: said, nothing recorded
 ⑤ how the listening ends, said: listen_control phrases; controls: "듣기 평가 문제 만들어 줘", "보이스 홀드로" (Claude's)
-⑥ the shortcut's keys: ctrl+shift+space and the like; controls: a bare letter or space, an unknown key
+⑥ the shortcut's keys: option+space built in (two keys), ctrl+shift+space and the like; controls: a bare letter or
+   space, an unknown key; keys another app holds are noted and said
 ⑦ through the real prompt hook: "올빗 듣기 홀드로" is answered by Orbit (blocked) and set; control: work goes on
 """
 import json
@@ -144,6 +148,22 @@ check('① hold: a tap shorter than %.1f s listens on until the words end' % lis
 pcm, why, ear = listen.record('listen', iter(tone(VOICE, 0.5) + tone(VOICE, 5)), after(1.0))
 check('① listen: a second press ends it at once', why == 'pressed again' and abs(ear.seconds - 1.0) < 0.11,
       (why, ear.seconds))
+def says(word, seconds):
+    def stopped():
+        ticks[0] += 1
+        return word if ticks[0] * listen.STEP >= seconds and ticks[0] * listen.STEP < seconds + listen.STEP else False
+    ticks[0] = 0
+    return stopped
+
+
+pcm, why, ear = listen.record('hold', iter(tone(ROOM, 0.2) + tone(VOICE, 1.0) + tone(ROOM, 5)), says('tap', 0.8))
+check('① "tap" from the keys: listens on although %.1f s of sound was already recorded (the keys timed it)' % 0.8,
+      why == 'quiet' and ear.how == 'listen', (why, ear.how))
+pcm, why, ear = listen.record('hold', iter(tone(VOICE, 5)), says('let go', 0.2))
+check('① "let go" from the keys ends a hold at once, even with less than %.1f s recorded (the microphone opened late)'
+      % listen.HOLD_TAP, why == 'let go' and ear.seconds < listen.HOLD_TAP, (why, ear.seconds))
+pcm, why, ear = listen.record('listen', iter(tone(VOICE, 5)), says('cancel', 0.3))
+check('① "cancel" ends it as cancelled', why == 'cancelled', why)
 saved = listen.MAX_SECONDS
 listen.MAX_SECONDS = 2.0
 pcm, why, ear = listen.record('hold', iter(tone(VOICE, 10)))
@@ -155,6 +175,14 @@ events = []
 live = set()
 
 
+clock = [0.0]
+
+
+def at(seconds):
+    clock[0] = seconds
+    return seconds
+
+
 def fake_trigger(how):
     def start(h):
         pid = 1000 + len(events)
@@ -162,37 +190,108 @@ def fake_trigger(how):
         events.append(('start', h, pid))
         return pid
 
-    def stop(pid):
-        events.append(('stop', pid))
-        live.discard(pid)
-    return hotkey.Trigger(start, stop, lambda pid: pid in live, lambda: how)
+    def stop(pid, why='let go'):
+        events.append(('stop', pid, why))
+        if why != 'tap':                              # a tap listens on
+            live.discard(pid)
+    return hotkey.Trigger(start, stop, lambda pid: pid in live, lambda: how, clock=lambda: clock[0])
 
 
 del events[:]
 t = fake_trigger('hold')
-seen = [t.pressed(), t.pressed(), t.released()]
+seen = [(at(0), t.pressed())[1], (at(0.3), t.pressed())[1], (at(1.5), t.released())[1]]
 check('② hold: the press starts it, a repeat while held starts nothing, the release stops it',
-      seen == ['started', 'busy', 'stopped'] and events == [('start', 'hold', 1000), ('stop', 1000)], (seen, events))
+      seen == ['started', 'busy', 'stopped'] and events == [('start', 'hold', 1000), ('stop', 1000, 'let go')],
+      (seen, events))
+del events[:]
+live.clear()
+t = fake_trigger('hold')
+seen = [(at(0), t.pressed())[1], (at(0.1), t.released())[1]]
+check('② hold: let go within %.1f s it was a tap (timed on the keys): "tap", it listens on' % hotkey.HOLD_TAP,
+      seen == ['started', 'tap'] and events[-1] == ('stop', 1000, 'tap') and 1000 in live, (seen, events))
+check('② the shortcut\'s way is auto when nothing is set (the press chooses)', listen.BUILT_IN_HOW == 'auto'
+      and listen.how_now(store) == 'auto', listen.how_now(store))
+del events[:]
+live.clear()
+t = fake_trigger('auto')
+seen = [(at(0), t.pressed())[1], (at(0.12), t.released())[1]]
+check('② auto, one short tap: a hold is started (no word lost while deciding), then "tap": it listens once',
+      seen == ['started', 'tap'] and events == [('start', 'hold', 1000), ('stop', 1000, 'tap')] and 1000 in live,
+      (seen, events))
+seen = [(at(5), t.pressed())[1]]
+check('② auto: a press while that listening runs ends it at once (what was said is sent)',
+      seen == ['stopped'] and events[-1] == ('stop', 1000, 'stop'), (seen, events))
+del events[:]
+live.clear()
+t = fake_trigger('auto')
+seen = [(at(10), t.pressed())[1], (at(12.5), t.released())[1]]
+check('② auto, held: listens while held, the release ends it ("let go")',
+      seen == ['started', 'stopped'] and events == [('start', 'hold', 1000), ('stop', 1000, 'let go')], (seen, events))
+del events[:]
+live.clear()
+t = fake_trigger('auto')
+seen = [(at(20), t.pressed())[1], (at(20.1), t.released())[1], (at(20.35), t.pressed())[1], (at(20.45), t.released())[1]]
+check('② auto, two taps: the tap\'s listening is cancelled (nothing sent) and the conversation starts',
+      seen == ['started', 'tap', 'conversation', None] and events == [
+          ('start', 'hold', 1000), ('stop', 1000, 'tap'), ('stop', 1000, 'cancel'), ('start', 'continuous', 1003)],
+      (seen, events))
+seen = [(at(40), t.pressed())[1], (at(40.1), t.released())[1]]
+check('② auto: in the conversation one press ends it', seen == ['stopped', None]
+      and events[-1] == ('stop', 1003, 'stop'), (seen, events))
+del events[:]
+live.clear()
+t = fake_trigger('auto')
+seen = [(at(50), t.pressed())[1], (at(50.1), t.released())[1], (at(51.2), t.pressed())[1]]
+check('② control: two taps %.1f s apart are not a double tap (the second ends the first, no conversation)' % 1.2,
+      seen == ['started', 'tap', 'stopped'] and not any(e[1] == 'continuous' for e in events if e[0] == 'start'),
+      (seen, events))
+del events[:]
+live.clear()
+t = fake_trigger('auto')
+seen = [(at(60), t.pressed())[1], (at(60.6), t.pressed())[1], (at(61.0), t.released())[1]]
+check('② control: the key repeating while held is not a second press (no conversation, a hold let go)',
+      seen == ['started', 'busy', 'stopped'] and events[-1] == ('stop', 1000, 'let go'), (seen, events))
+del events[:]
+live.clear()
+t = fake_trigger('auto')
+seen = [(at(70), t.pressed())[1]]
+live.clear()                                          # its release was never seen; it ended by itself
+seen.append((at(75), t.pressed())[1])
+check('② control: a release that never came does not leave the key dead (a later press starts anew)',
+      seen == ['started', 'started'], (seen, events))
 del events[:]
 live.clear()
 t = fake_trigger('listen')
-seen = [t.pressed(), t.released(), t.pressed()]
+seen = [(at(100), t.pressed())[1], (at(100.1), t.released())[1], (at(103), t.pressed())[1]]
 check('② listen: the press starts it, the release does nothing, a second press stops it',
-      seen == ['started', None, 'stopped'] and events == [('start', 'listen', 1000), ('stop', 1000)], (seen, events))
+      seen == ['started', None, 'stopped'] and events == [('start', 'listen', 1000), ('stop', 1000, 'stop')],
+      (seen, events))
 del events[:]
 live.clear()
 t = fake_trigger('listen')
+at(110)
 t.pressed()
+t.released()
 live.clear()                                         # it ended by itself (the words ended)
-seen = [t.pressed()]
+seen = [(at(115), t.pressed())[1]]
 check('② a press after it ended starts a new one', seen == ['started'] and [e[0] for e in events] == ['start', 'start'],
       events)
 real = hotkey.trigger_for(home, ['true'], {}, WORK / 'hotkey-test.log')
 real._stop(4242)
 check('② the stop is the file the listening reads', listen.stop_file(home, 4242).read_text() == 'let go'
       and listen.stop_file(home, 4242).parent == home / 'voice')
+real._stop(4242, 'cancel')
+check('② …and says how to end ("cancel" for a double tap)', listen.stop_file(home, 4242).read_text() == 'cancel')
 listen.stop_file(home, 4242).unlink()
 check('② control: "recording" is false for a pid that is not recording', not real._recording(4242))
+slow = hotkey.trigger_for(home, [sys.executable, '-c', 'import time; time.sleep(3)'], {}, WORK / 'hotkey-test.log')
+sleeper = slow._start('listen')                       # alive, its microphone never opened (no recording file)
+young = slow._recording(sleeper)
+os.kill(sleeper, 9)
+os.waitpid(sleeper, 0)                                # reaped (the login item ignores SIGCHLD so the system reaps)
+check('② a listening just started counts as recording before its microphone opens (a double tap can come first)',
+      young, sleeper)
+check('② control: once that process is gone it is not recording', not slow._recording(sleeper))
 
 
 def stop_after(seconds):
@@ -234,6 +333,27 @@ out = listen.turn(store, 'hold', ENV, source=stop_after(1.0), transcriber=transc
 check('② a listening started without the shortcut stops on its stop file too (and removes it)',
       out.get('ended') == 'let go' and not listen.stop_file(home).exists()
       and not listen.recording_file(home).exists(), out)
+
+
+def word_after(word, seconds):
+    for index, chunk in enumerate(tone(VOICE, 10)):
+        if index == int(seconds / listen.STEP):
+            listen.stop_file(home).write_text(word)
+        yield chunk
+
+
+del said[:], typed[:], copied[:]
+written = []
+out = listen.turn(store, 'hold', ENV, source=word_after('cancel', 0.3),
+                  transcriber=lambda path: written.append(path) or '보내지면 안 됨', speak=said.append,
+                  typer=lambda target, steps: typed.append((target['target'], steps)), copy=copied.append)
+check('② a double tap\'s first listening ends cancelled: nothing written down, typed, copied or said',
+      out.get('did') == 'cancelled' and not written and not typed and not copied and not said
+      and not listen.stop_file(home).exists(), (out, said))
+out = listen.turn(store, 'auto', ENV, source=iter(tone(ROOM, 0.5) + tone(VOICE, 1.0) + tone(ROOM, 3)),
+                  transcriber=transcriber_says(''), speak=said.append, copy=copied.append)
+check('② auto called (not pressed) listens as listen: the words, then quiet', out.get('how') == 'listen'
+      and out.get('ended') == 'quiet', out)
 
 # ③ what was heard, done ------------------------------------------------------------------------------------------
 out = go_listen('루미 위젯으로 옮겨 줘')
@@ -289,10 +409,11 @@ check('④ the recording is removed once written down', heard_files and not any(
 
 # ⑤ how the listening ends, said -------------------------------------------------------------------------------------
 cases = {'올빗 듣기 홀드로': 'hold', '듣기 방식 리슨으로 바꿔 줘': 'listen', '올빗 듣기 모드를 탭으로': 'listen',
-         'listen hold': 'hold', '받아쓰기 홀드로 해 줘': 'hold'}
+         'listen hold': 'hold', '받아쓰기 홀드로 해 줘': 'hold', '올빗 듣기 자동으로': 'auto', 'listen auto': 'auto'}
 wrong = {t: voice.listen_control(t) for t, want in cases.items() if voice.listen_control(t) != want}
 check('⑤ the ways of saying it', not wrong, wrong)
-controls = ['듣기 평가 문제 만들어 줘', '보이스 홀드로', '올빗 음성 꺼', '홀드로 바꿔 줘', '듣기 홀드 기능을 구현해 줘']
+controls = ['듣기 평가 문제 만들어 줘', '보이스 홀드로', '올빗 음성 꺼', '홀드로 바꿔 줘', '듣기 홀드 기능을 구현해 줘',
+            '올빗 음성 자동으로', '듣기 자동화 스크립트 만들어 줘']
 leaked = [t for t in controls if voice.listen_control(t)]
 check('⑤ controls: work for the model, Claude\'s /voice and Orbit\'s voice switch are not this', not leaked, leaked)
 
@@ -308,6 +429,16 @@ for spec in ('space', 'a', 'ctrl+banana', 'hyper+space', ''):
     except ValueError:
         refused.append(spec)
 check('⑥ controls: a bare letter or space, an unknown key or modifier, nothing', len(refused) == 5, refused)
+check('⑥ built in: two keys, option+space (not ctrl+space, the input source switch; not cmd+space, Spotlight)',
+      hotkey.BUILT_IN_KEY == 'option+space' and hotkey.parse(hotkey.BUILT_IN_KEY)[:2] == (49, 0x800)
+      and hotkey.status(store)['key'] == 'option+space', hotkey.status(store))
+heard_refusal = []
+line = hotkey.refused(home, 'option+space', 'another app already uses option+space', say=heard_refusal.append)
+noted = json.loads(hotkey.status_file(home).read_text())
+check('⑥ keys another app holds: noted for status and said aloud ("옵션 스페이스" … "다른 키를 골라 주세요")',
+      noted.get('registered') is False and 'another app' in noted.get('error', '') and heard_refusal == [line]
+      and '옵션 스페이스' in line and '다른 키' in line, (noted, heard_refusal))
+hotkey.status_file(home).unlink()
 
 
 
@@ -409,8 +540,8 @@ if os.environ.get('ORBIT_LISTEN_REAL') == '1' and sys.platform == 'darwin':
     item.terminate()
     log_text = item.communicate(timeout=5)[0]
     started = (WORK / 'started.txt').read_text() if (WORK / 'started.txt').exists() else ''
-    check('REAL the shortcut is registered and a press starts "listen --how listen --from-hotkey"',
-          noted.get('registered') is True and 'listen --how listen --from-hotkey' in started,
+    check('REAL the shortcut is registered and a press starts "listen --how hold --from-hotkey" (auto: a hold first)',
+          noted.get('registered') is True and 'listen --how hold --from-hotkey' in started,
           (noted, pressed.stderr, log_text[-300:], started))
 
 store.close()
