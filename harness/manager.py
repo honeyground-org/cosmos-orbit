@@ -86,6 +86,18 @@ def diagnose(task, paused=False, message='', handoff=False):
         return _row('undefined', 'Define the completion items first, then work through them.')
     evidence = data.get('done_evidence') or {}
     missing = [d for d in d_items if not evidence.get(d['id'])]
+    from .attach import held_items, open_asks
+    asks = open_asks(data)
+    asked = []
+    if asks:
+        held = held_items(data)
+        free = [d for d in missing if d['id'] not in held]
+        if not free and ('all' in held or missing):
+            # Every item left needs the user's answer: now the task waits, and the user is told (patrol, attention).
+            return _row('waiting_for_user', 'Nothing until the user answers: ' + _short(asks[-1]['text'], 300))
+        missing = free
+        asked = ['asked the user (they are told; do not ask again, go on without it): %s — holds %s'
+                 % (_short(a['text'], 160), ' '.join(a.get('blocks') or [])) for a in asks[-2:]]
     # The executor's own list of what is left counts until the user speaks again: an answer or a correction after
     # the claim makes it yesterday's list (it named the question the user has since answered).
     last_prompt = ((data.get('prompts') or [{}])[-1]).get('at') or ''
@@ -97,7 +109,7 @@ def diagnose(task, paused=False, message='', handoff=False):
                     'its evidence%s, then claim. A pass closes the task as complete; unmet items come back to you.'
                     % (' (no evidence yet: ' + ', '.join(d['id'] for d in missing) + ')' if missing else ''),
                     ['%s %s' % (d['id'], _short(d['text'])) for d in missing])
-    items = ['%s %s' % (d['id'], _short(d['text'])) for d in missing] + [_short(r, 200) for r in remaining]
+    items = ['%s %s' % (d['id'], _short(d['text'])) for d in missing] + [_short(r, 200) for r in remaining] + asked
     checkpoint = (data.get('checkpoints') or [{}])[-1].get('next')
     if checkpoint:
         items.append('checkpoint: ' + _short(checkpoint, 200))
@@ -137,8 +149,9 @@ def instruction(store, task, found):
     elif found['reason'] in ('interrupted', 'finished_unclaimed', 'review_unmet', 'checks_failed'):
         lines.append('Evidence: %s evidence %s D1 --command \'["…"]\' | --file PATH | --note "…"   ·   then: %s claim %s --summary "…"'
                      % (prefix, tid, prefix, tid))
-    lines.append('A progress report is not a reason to stop. If a real dependency needs the user, record it: '
-                 '%s claim %s --question "specific missing input".' % (prefix, tid))
+    lines.append('A progress report is not a reason to stop. If a real dependency needs the user, record it with the items '
+                 'it holds, and go on with the rest: %s claim %s --question "specific missing input" --blocks D… (or all).'
+                 % (prefix, tid))
     return '\n'.join(lines)[:2400]
 
 
@@ -167,6 +180,17 @@ def progress_line(task):
         line += ' · every item closed — G0 and the fixed checks remain'
     if gone:
         line += ' · withdrawn (− dropped · ↪ superseded · ? awaiting review): ' + ' '.join(gone)
+    from .attach import held_items
+    held = held_items(data)
+    proven = [d for d in items if evidence.get(d['id']) or judged.get(d['id']) == 'met']
+    left = [d for d in items if d not in proven]
+    line += ' · %d/%d proven' % (len(proven) + len(done_marks), len(items) + len(done_marks))
+    if held & {d['id'] for d in left}:
+        line += ' · ⏸ waiting for the user\'s answer: ' + ' '.join(d['id'] for d in left if d['id'] in held)
+    nxt = next((d for d in left if d['id'] not in held), None)
+    if nxt:
+        text = ' '.join(str(nxt['text']).split())
+        line += ' · NEXT ITEM: ' + (text if text.startswith(nxt['id'] + ' ') else nxt['id'] + ' ' + text)[:170]
     return line
 
 

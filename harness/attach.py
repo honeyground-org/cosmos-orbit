@@ -75,6 +75,138 @@ def asks_user(message):
     return bool(prose) and bool(ASKS_OR_OFFERS.search(prose[-1]) or OFFERS_IF.search(prose[-1]))
 
 
+# ---------------------------------------------------------------- questions that hold only what they are about
+
+def open_items(data):
+    """The D items still to prove: no evidence recorded yet."""
+    evidence = data.get('done_evidence') or {}
+    return [d['id'] for d in data.get('done') or [] if d['id'].startswith('D') and not evidence.get(d['id'])]
+
+
+def open_asks(data):
+    """The questions the user has not answered yet (claim --question), oldest first."""
+    return [a for a in data.get('asks') or [] if not a.get('answered_at')]
+
+
+def held_items(data):
+    """The D items an unanswered question holds: nothing else waits for the user."""
+    held = set()
+    for ask in open_asks(data):
+        held.update(ask.get('blocks') or [])
+    return held
+
+
+def follow_ledger(store, task_id, environ=None):
+    """The session that writes this task's ledger (done, evidence, claim) works on it: bind it here when its binding names
+    another task. Measured 2026-12-07 11:37 KST: this repository's own session attached a new request in another
+    checkout and worked on it (D1, D6 proven), but stayed bound to the voice task, which waited for the user; at its
+    stop the guard read that waiting task and let it stop with D2-D5 open, and the new task had no session for the
+    guard or the patrol to send back. Returns the task it was bound to before, or None when nothing moved."""
+    env = os.environ if environ is None else environ
+    if env.get('CLAUDE_CODE_SESSION_ID') and env.get('CLAUDE_CODE_ENTRYPOINT') != 'sdk-cli':
+        session = env['CLAUDE_CODE_SESSION_ID']
+    elif env.get('CODEX_THREAD_ID') and not env.get('CLAUDE_CODE_SESSION_ID'):
+        session = env['CODEX_THREAD_ID']
+    else:
+        return None                                      # no session, or a helper run another session started
+    binding = store.session_task(session)
+    if binding and (binding['ended'] or binding['task_id'] == task_id):
+        return None                                      # already here, or an ended session is not revived
+    task = store.get(task_id)
+    if task['status'] in CLOSED or task['data'].get('mode') != 'attached':
+        return None
+    previous = binding['task_id'] if binding else None
+    store.bind_session(session, task_id, task['workspace'])
+    if previous and previous != NO_TASK:
+        _withdraw_moved(store, previous, session)
+    with store.db:
+        store._event(task_id, 'session_followed', {'session': session, 'from': previous, 'layer': 'control'})
+    if previous and previous != NO_TASK:
+        try:
+            with store.db:
+                store._event(previous, 'session_left', {'session': session, 'to': task_id, 'layer': 'control'})
+        except Exception:  # noqa: BLE001 - the old task's record is a note only
+            pass
+    return previous
+
+
+def asks_list(store):
+    """Every question the user has not answered yet, across open attached tasks, oldest first: where it was asked,
+    what it holds, and whether the rest of that task goes on meanwhile."""
+    from .attention import question
+    rows = []
+    for (tid,) in store.db.execute("SELECT id FROM tasks WHERE status IN ('working','needs_input','checking','verifying')").fetchall():
+        task = store.get(tid)
+        if task['data'].get('mode') != 'attached':
+            continue
+        items = list(open_asks(task['data']))
+        if not items and task['status'] == 'needs_input':
+            items = [{'at': task['updated'], 'text': question(task), 'blocks': ['all']}]
+        for ask in items:
+            rows.append({'task': tid, 'where': Path(task['workspace']).name, 'at': ask['at'], 'question': ask['text'][:300],
+                         'session': ask.get('session') or (task['data'].get('context_live') or {}).get('session'),
+                         'holds': ask.get('blocks') or ['all'], 'repeats': ask.get('repeats', 0),
+                         'goes_on': task['status'] == 'working'})
+    return sorted(rows, key=lambda r: r['at'])
+
+
+def same_question(a, b):
+    """Two questions that ask the same thing: equal once spaces and punctuation go, one inside the other, or sharing
+    most of their words (2026-11-30: one Codex task asked about the same live-device setup 7 times, worded anew)."""
+    from .requirements import _compact
+    x, y = _compact(a or ''), _compact(b or '')
+    if not x or not y:
+        return False
+    if x == y or (min(len(x), len(y)) >= 12 and (x in y or y in x)):
+        return True
+    wx, wy = set(re.findall(r'\w{2,}', (a or '').lower())), set(re.findall(r'\w{2,}', (b or '').lower()))
+    return len(wx) >= 3 and len(wy) >= 3 and len(wx & wy) / len(wx | wy) >= 0.6
+
+
+def _withdraw_moved(store, task_id, session):
+    """The session left this task: the change it typed here and nobody folded into the items yet was the new task's
+    request, not a change of this one (12-07 11:19: a new request typed into the session of a task waiting for the user was
+    recorded as that task's changed request). The pending change goes, and a question the task waited on waits again."""
+    from .simple_loop import stop_for_input
+    try:
+        with store.lock('task:' + task_id):
+            old = store.get(task_id)
+            data = old['data']
+            pending = data.get('requirements_pending') or {}
+            said = ' '.join(str(pending.get('text') or '').split())[:200]
+            mine = any(p.get('session') == session and ' '.join(str(p.get('text') or '').split())[:200] == said
+                       for p in data.get('prompts') or [])
+            if not pending or not mine or old['status'] in CLOSED:
+                return False
+            data.pop('requirements_pending', None)
+            for ask in data.get('asks') or []:          # the new request answered none of them
+                if ask.get('answered_at') and ' '.join(str(ask.get('answer') or '').split())[:200] == said:
+                    ask.pop('answered_at', None)
+                    ask.pop('answer', None)
+            store.save(old, old['status'], 'requirement_moved', {'session': session, 'text': (pending.get('text') or '')[:200],
+                                                                 'layer': 'control'})
+            asked = (data.get('executor_result') or {}).get('question') or ''
+            proven = [e.get('at') or '' for entries in (data.get('done_evidence') or {}).values() for e in entries]
+            if asked and old['status'] == 'working' and (data.get('claimed_at') or '') >= max(proven or ['']):
+                stop_for_input(store, old, asked)
+            return True
+    except (RuntimeError, ValueError):
+        return False
+
+
+def _blocks(data, blocks):
+    """--blocks as given: 'all' or D IDs (comma or space separated), checked against the list."""
+    words = [w for w in re.split(r'[\s,]+', ' '.join(blocks) if isinstance(blocks, (list, tuple)) else str(blocks)) if w]
+    if any(w.lower() == 'all' for w in words):
+        return list(open_items(data)) or ['all']
+    known = {d['id'] for d in data.get('done') or [] if d['id'].startswith('D')}
+    wrong = [w for w in words if w.upper() not in known]
+    if wrong or not words:
+        raise ValueError('--blocks takes D items of this task (%s) or all; not: %s'
+                         % (' '.join(sorted(known, key=lambda i: int(i[1:]) if i[1:].isdigit() else 0)), ' '.join(wrong) or '(nothing)'))
+    return sorted({w.upper() for w in words}, key=lambda i: int(i[1:]) if i[1:].isdigit() else 0)
+
+
 BRIEF_LIMIT = 2400
 MIN_TASK_PROMPT = 20
 
@@ -885,6 +1017,9 @@ def _apply_prompt(store, task, text, session=None):
                                                  'at': now(), 'source': 'prompt', 'kind': kind})
     if kind != 'question':
         data.pop('asked_while_waiting', None)            # an answer, an order or a go-ahead settles what was asked
+        if kind != 'agent':
+            for ask in open_asks(data):                  # …and frees the items the question held
+                ask.update(answered_at=now(), answer=text[:300])
     status = task['status']
     if task['status'] == 'needs_input':
         if kind == 'question':
@@ -1114,7 +1249,7 @@ def blind_items(task):
     return found
 
 
-def claim(store, task_id, summary='', remaining=(), question='', settle=None, concepts=()):
+def claim(store, task_id, summary='', remaining=(), question='', settle=None, concepts=(), blocks=None, require_blocks=False):
     """The executor's completion claim. Checks run now; the independent review is queued (or run with wait).
 
     settle: {'add': [texts]} or {'keep': 'why'} — the list revision a changed request needs, made under the same
@@ -1158,6 +1293,35 @@ def claim(store, task_id, summary='', remaining=(), question='', settle=None, co
         data.update(reason='', reason_code='')
         if answer['question']:
             data['verification_pending'] = False
+            # A question holds only the items it is about (2026-11-30..12-07: 86 stops waited for the user, the whole
+            # task each time, while other items could go on; one Codex task asked the same live-device question 7
+            # times and the user typed "왜 하다가 멈춰 있는 거야?"). Which items it holds is the executor's to say.
+            still = [i for i in open_items(data) if i not in held_items(data)]
+            if blocks is None and still and require_blocks:   # the CLI, which sessions call, always asks
+                raise ValueError('Which open items need this answer? Open: %s. Run again with --blocks D… (the others go on '
+                                 'while the user is asked; they are told now) or --blocks all (nothing can go on without it).'
+                                 % ' '.join(still))
+            held = _blocks(data, blocks) if blocks is not None else (list(still) or ['all'])
+            free = [i for i in still if i not in held]
+            same = next((a for a in open_asks(data) if same_question(a['text'], answer['question'])), None)
+            if same:                                     # asked before and not answered: not a new question
+                held = sorted(set(same.get('blocks') or []) | set(held), key=lambda i: (i == 'all', i))
+                same.update(blocks=held, repeated_at=now(), repeats=same.get('repeats', 0) + 1)
+                free = [i for i in still if i not in held]
+                with store.db:
+                    store._event(task_id, 'question_repeated', {'first_at': same['at'], 'repeats': same['repeats'],
+                                                                'layer': 'control'})
+            else:
+                data.setdefault('asks', []).append({'at': now(), 'text': answer['question'][:1000], 'blocks': held,
+                                                    'session': (data.get('context_live') or {}).get('session')})
+                del data['asks'][:-20]
+            if free:
+                data['objective_progress'] = {'remaining': remaining, 'next_action': 'Continue ' + ' '.join(free)
+                                              + ' while the user is asked: ' + answer['question'][:300],
+                                              'source': 'executor_report'}
+                data['development']['phase'] = 'ready'
+                store.save(task, 'working', 'question_recorded', {'blocks': held, 'continues': free, 'layer': 'control'})
+                return task
             data['objective_progress'] = {'remaining': remaining, 'next_action': answer['question'], 'source': 'executor_report'}
             store.save(task, task['status'], 'claimed', {'finished': False, 'question': True})
             stop_for_input(store, task, answer['question'])
@@ -1951,6 +2115,15 @@ def _handle(store, event, payload, host):
         text = (payload.get('prompt') or '').strip()
         from .requirements import classify
         if classify(text) == 'system':
+            from .requirements import host_generated
+            if task and session and host_generated(text):
+                # The host's own request in a session of its own (Codex Desktop's suggestions): a task that session took
+                # over at its start (continuity.release_adoption) goes back, as it ran no turn for it.
+                try:
+                    if continuity.release_adoption(store, task['id'], session, root):
+                        hook_log(store, 'host request: %s released %s' % (session, task['id']))
+                except (RuntimeError, ValueError) as error:
+                    hook_log(store, 'host request adoption not released: ' + repr(error)[:200])
             return None  # background-task and monitor notifications never create or change a task
         def refused(reply):
             """A prompt Orbit blocks runs no turn, so no Stop hook closes the turn it opened (measured 2026-11-05 in
@@ -2228,7 +2401,9 @@ def stop_decision(store, task, payload):
         return {'decision': 'block', 'reason': (
             'Orbit: the user changed the request at %s ("%s"). Before you continue, revise the result goals and, if it needs one, '
             'the verification: %s done %s --add \'<what the change requires>\' [--check \'["python3","-m","pytest","…"]\'] '
-            '(or `done ID --keep --because \'…\'` if the current items already cover it — --keep takes no text; rewriting the whole list needs --rewrite). Fixed checks can only be added.'
+            '(or `done ID --keep --because \'…\'` if the current items already cover it — --keep takes no text; rewriting the whole list needs --rewrite). Fixed checks can only be added. '
+            'If it is a different request, not a change of this task, attach it on its own (attach --workspace DIR "...") and '
+            'write its items: this session follows it, and this task goes back to what it waited on.'
             % (requirements_hhmm(pending['at']), pending['text'][:300], prefix, task['id']))}
     message = str(payload.get('last_assistant_message') or '')
     executor = data.get('executor_result') or {}

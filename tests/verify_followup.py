@@ -236,7 +236,7 @@ def run(base, store):
     print('⑥ the CLI')
     root, pay, tid = attached(store, base, 'repo-cli', 's5')
     cli = [sys.executable, str(ROOT / 'bin' / 'cosmos-orbit'), '--home', str(store.home)]
-    ran = subprocess.run(cli + ['claim', tid, '--summary', '선택 필요', '--question', '어느 쪽?',
+    ran = subprocess.run(cli + ['claim', tid, '--summary', '선택 필요', '--question', '어느 쪽?', '--blocks', 'all',
                                 '--concept', '로그인 시 자동 실행 | 로그인 때 켜 주는 방식'], capture_output=True, text=True)
     check('claim --concept records the card (exit 2 = waiting for the user, by convention)', ran.returncode == 2 and (store.get(tid)['data'].get('followup') or {}).get('cards'),
           ran.stderr[-300:])

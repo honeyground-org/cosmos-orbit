@@ -46,6 +46,20 @@ _AND_ELLIPSIS = re.compile(r'^and\s+(?!(?:is|are|was|were|do|does|did|has|have|h
                            r'when|where|who|which|whose|whom)\b)[^?]{1,60}\?\s*$')
 _SYSTEM = re.compile(r'^\s*<(task-notification|system-reminder|local-command-[a-z-]+|command-name|command-message|command-args|'
                      r'user-prompt-submit-hook|bash-input|bash-stdout|bash-stderr)\b', re.I)
+# Codex Desktop's own requests, each run in a session of its own through the same hooks: the suggested next message for the
+# empty composer ("This is an app-generated request for a suggested next user message. The user did not write this
+# message.") and the suggestions of what Codex can do in the folder ("# Overview / Generate 0 to 3 hyperpersonalized
+# suggestions …"). The user wrote neither. Measured 2026-12-03 to 12-07: 6 tasks opened for them in the projects
+# folder, each such session served Orbit's brief and, at its stop, told to define completion items.
+_HOST_GENERATED = re.compile(r'^\s*(?:This is an app-generated request\b|#\s*Overview\s+Generate \d+ to \d+ '
+                             r'hyperpersonalized suggestions\b)')
+
+
+def host_generated(text):
+    """True for a request the host app wrote for itself (_HOST_GENERATED), never the user's words."""
+    return bool(_HOST_GENERATED.match(text or ''))
+
+
 # Another session's message (a subagent, a teammate) delivered as a prompt: it runs a turn and travels with a handoff like
 # a request, but it is that agent's words, so it never changes the goal, reopens a task or opens one (2026-11-25: a
 # teammate's ledger report was recorded as the user changing the request, and the session was asked to revise).
@@ -59,7 +73,8 @@ _GO = sorted({
     '좋아', '좋아요', '좋습니다', '응', '네', '예', '그래', '그래요', '오케이', 'ㅇㅋ', 'ㄱㄱ', '확인', '알겠어', '알겠습니다',
     '계속', '계속해', '계속해줘', '계속해요', '계속해주세요', '계속진행', '계속진행해', '진행', '진행해', '진행해줘', '진행해요',
     '진행해주세요', '진행부탁해', '진행부탁해요', '진행부탁합니다', '부탁해', '부탁해요', '부탁합니다', '이어서', '이어서진행',
-    '이어서진행해', '이어서해', '이어서해줘', '그렇게해', '그렇게해줘', '그렇게해주세요', '고마워', '고마워요', '감사', '감사합니다',
+    '이어서진행해', '이어서해', '이어서해줘', '작업을해', '작업해', '작업을해줘', '작업해줘', '작업을계속해', '작업', '해', '마저해', '마저',
+    '끝까지', '멈추지말고', '쭉', '그렇게해', '그렇게해줘', '그렇게해주세요', '고마워', '고마워요', '감사', '감사합니다',
 }, key=len, reverse=True)
 _GO_ONLY = re.compile('^(?:' + '|'.join(re.escape(w) for w in _GO) + ')+$')
 
@@ -172,7 +187,7 @@ def classify(text, learned=None):
     final question, and the statements before it are context unless they themselves give an order or name work.
     Matching the whole message at once let a describing clause in the context ("…확인할 수 있어.") read as an ask."""
     stripped = (text or '').strip()
-    if _SYSTEM.match(stripped):
+    if _SYSTEM.match(stripped) or _HOST_GENERATED.match(stripped):
         return 'system'
     if _AGENT.match(stripped):
         return 'agent'

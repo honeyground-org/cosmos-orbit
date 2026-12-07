@@ -528,12 +528,47 @@ Where it keeps its records, all under the Orbit home (`~/.local/share/local-harn
 `hooks.log` (the signals), `evolve.log` (each background run), `evolve/<candidate>.md` (proposals) and the
 ledger events `evolution_merged`, `evolution_proposed` and `evolution_rejected` with every gate's result.
 
+## A question holds only what it is about
+
+Measured 2026-11-30 to 12-07 (34 tasks): 86 stops waited for the user, and each time the whole task waited, though
+other items could go on. One Codex task asked the same live-device question 7 times between pieces of feature work,
+and the user typed "왜 하다가 멈춰 있는 거야?". So a question now names the items that need its answer:
+
+    cosmos-orbit claim <task> --question 'Which bucket name?' --blocks D3     # D1, D2 go on; the user is told now
+    cosmos-orbit claim <task> --question 'Postgres or MySQL?' --blocks all    # nothing can go on: the task waits
+
+Without `--blocks` the command refuses and lists the open items, so the choice is made each time. While the answer
+is pending, the manager and the Stop guard send the session back to the other items, and the brief marks the question
+"asked: do not ask again". The task waits only when every item left needs the answer. The user's next message
+settles the question and frees the items it held.
+
+## Every question in one place, and the work keeps moving
+
+- `cosmos-orbit asks` lists every question waiting for you across sessions: where, since when, the items it holds,
+  and whether the rest of that task goes on meanwhile (`--json` too). A question asked again in other words is not
+  stacked: it is counted, and the session is told it was already asked.
+- A question is told the moment it is recorded (the session's terminal or the desktop, and the voice when it is on),
+  and again by the patrol while it waits.
+- Every instruction a stopped session gets carries its progress: `3/7 proven`, the items waiting for your answer
+  (⏸) and `NEXT ITEM: D4 …`.
+- A session follows the task whose ledger it writes (`done`, `evidence`, `claim`). Measured 2026-12-07 11:37: a
+  session bound to a task waiting for the user worked on a new one and was let stop with that one's items open. A
+  request it typed into the waiting task then leaves it, and that task waits on its question again.
+- The patrol and the supervisor wake an idle session under memory pressure "warn" (heavy commands stay refused); only
+  "critical" or a nearly full disk holds them back. This Mac read "warn" through the working day, and in the seven
+  days before, the patrol continued no session. Why a session was not continued is recorded (`patrol_outcome`), and
+  a task with work left and no session is told once.
+- Past the handoff point, a session is told to end its turn only where Orbit starts the fresh context itself.
+  Elsewhere it records a checkpoint and keeps working, and the host's own compaction carries it on. Before, it was
+  told to end the turn and then sat waiting for /clear.
+- Codex Desktop's own requests (the suggested next message, the "what can Codex do here" suggestions) open no task.
+
 ## Background at a stop (follow-up)
 
 Working with Claude and Codex, a person can miss what an explanation means and then decide on a guess. When a task
 stops to ask the user, or its review verifies it, the executor may name the concepts that stop rests on:
 
-    cosmos-orbit claim <task> --summary '…' --question 'A or B?' \
+    cosmos-orbit claim <task> --summary '…' --question 'A or B?' --blocks all \
       --concept 'launch at login | macOS starts a program when you log in | Orbit is handed to launchd | A needs no restart'
 
 Orbit then shows **one line** at the stop, at most three concepts, once: `배경 · ① launch at login — "팔로업 1"`.

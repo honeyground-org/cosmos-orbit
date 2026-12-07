@@ -178,7 +178,13 @@ def _speak(store, host, payload, env, session, tokens, measured):
         pass                                              # a review holds the task: the notice still goes
     if not limit or tokens < limit or (not due and not block):
         return None
-    text = message(store, task, tokens, limit, ceiling, level, block)
+    try:
+        cannot = takes_over(store, session)
+    except Exception as error:  # noqa: BLE001 - unknown: the usual advice
+        cannot = None
+    if cannot:
+        block = False                                     # refusing tools here would only stop the work
+    text = message(store, task, tokens, limit, ceiling, level, block, cannot)
     if due:
         store.preference(MARKER + session, json.dumps({'tokens': tokens, 'level': level, 'limit': limit,
                                                        'ceiling': ceiling, 'at': now()}))
@@ -197,7 +203,28 @@ def _k(tokens):
     return '%dk' % round(tokens / 1000)
 
 
-def message(store, task, tokens, limit, ceiling, level, block):
+def takes_over(store, session):
+    """None when Orbit itself starts the fresh context once this session ends its turn (automatic handoff, a terminal
+    it can type into, room to wake it); otherwise why not. Measured 2026-12-07 12:00 KST: told past its point to "end
+    the turn", this repository's own session did; the supervisor stood down on the memory pressure 'warn' this Mac
+    reads all day, nothing cleared the session, and the work sat until the user typed "여기서도 멈췄잖아?"."""
+    from . import continuity, machine, wake
+    forced = os.environ.get('ORBIT_HANDOFF_TAKES_OVER', '').lower()
+    if forced in ('yes', 'on', '1', 'true'):
+        return None                                      # stated by the caller (a test standing for a typed-into pane)
+    if forced in ('no', 'off', '0', 'false'):
+        return 'stated by ORBIT_HANDOFF_TAKES_OVER'
+    if continuity.handoff_mode(store) != 'auto':
+        return 'automatic handoff is off (context tell)'
+    terminal, reason = wake.resolve(store, session=session)
+    if not terminal:
+        return 'no terminal Orbit can type into (%s)' % reason
+    if machine.wake_blocked(store.home):
+        return 'the machine is under critical pressure'
+    return None
+
+
+def message(store, task, tokens, limit, ceiling, level, block, cannot=None):
     """At most MESSAGE_CHARS characters: the size, the point and the ceiling, the checkpoint command, end the turn."""
     from .attach import orbit_command
     for orbit in (orbit_command(store), 'cosmos-orbit'):
@@ -216,6 +243,11 @@ def message(store, task, tokens, limit, ceiling, level, block):
                     'Finish only the step in hand, then record a checkpoint (%s) and end the turn, so a fresh context '
                     'continues from the checkpoint and the ledger instead of re-reading this one.'
                     % (_k(tokens), _k(limit), ('ceiling %s' % _k(ceiling)) if ceiling else 'no ceiling', checkpoint))
+        if cannot:
+            text = ('Orbit: this conversation is %s tokens, past its handoff point %s, measured at this tool call. Orbit '
+                    'cannot start the fresh context here (%s), so do NOT end the turn to wait for one: that stops the '
+                    'work. Record a checkpoint now (%s) and keep working on the next item; the host\'s own compaction '
+                    'carries this session on.' % (_k(tokens), _k(limit), cannot, checkpoint))
         if len(text) <= MESSAGE_CHARS:
             return text
     return text[:MESSAGE_CHARS]

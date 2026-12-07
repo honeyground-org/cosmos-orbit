@@ -62,7 +62,10 @@ class Env:
     def __init__(self, base):
         self.base = base
         self.home = base / 'home'
-        self.vars = dict(os.environ, CLAUDE_CONFIG_DIR=str(base / 'claude'), CODEX_HOME=str(base / 'codex'))
+        # These sessions stand for panes Orbit types into, where it starts the fresh context itself (midturn.takes_over;
+        # where it cannot, the advice is to keep working: verify_asks ⑫).
+        self.vars = dict(os.environ, CLAUDE_CONFIG_DIR=str(base / 'claude'), CODEX_HOME=str(base / 'codex'),
+                         ORBIT_HANDOFF_TAKES_OVER='yes')
 
     def run(self, args, stdin=None, home=None, **extra):
         env = dict(self.vars)

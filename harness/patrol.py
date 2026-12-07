@@ -16,7 +16,8 @@ The round decides from what it sees, not from that bookkeeping: the task needs w
 the Stop guard uses; a question for the user never counts), the session's last hook was IDLE_BEFORE ago or more, no
 supervisor holds it, and its screen shows an empty input line. It types only where the supervisor would: a known
 terminal (cmux, tmux), automatic continuation on (`cosmos-orbit supervision auto`), the hourly typing bound
-(wake.allowed), and not while the kernel reports memory pressure or the disk is nearly full (machine.tight: 'machine_busy',
+(wake.allowed), and not while the kernel reports critical memory pressure or the disk is nearly full (machine.wake_blocked:
+'machine_busy'; 'warn' only holds back heavy commands, 2026-12-07),
 the next round looks again). One idle stretch is continued at most MAX_NUDGES times; a session that does not move after that, or
 one Orbit may not type into, is the user's to look at, and they are told once.
 
@@ -138,7 +139,7 @@ def nudge(store, task, session, runner=None, at=None, desktop=None):
                    'Orbit: task %s stopped with work left (%s): %s' % (tid, why, _left(task)), run, desktop)
         return 'gave_up' if state['sent'] >= MAX_NUDGES else 'notify_only'
     from . import machine
-    if machine.tight(store.home):
+    if machine.wake_blocked(store.home):
         return 'machine_busy'                            # memory pressure or a nearly full disk: the next round decides
     permitted, gap = wake.allowed(store.home, terminal['target'])
     if not permitted or gap:
@@ -168,6 +169,32 @@ def nudge(store, task, session, runner=None, at=None, desktop=None):
     return supervision.press_continuation(store, tid, session, terminal, run, by='patrol')
 
 
+def _keep_outcome(store, task_id, session, outcome):
+    """Record why a session with work left was or was not sent back, when that changes. Until 2026-12-07 only
+    'continued', 'told' and errors were written: over seven days the round sent 686 notices and continued no session,
+    and nothing said why (not bound, a turn still open, an answer that asks, a screen it could not read …)."""
+    key = '%soutcome:%s:%s' % (KEY, task_id, session)
+    if store.preference(key) == outcome:
+        return
+    store.preference(key, outcome)
+    with store.db:
+        store._event(task_id, 'patrol_outcome', {'session': session, 'outcome': outcome, 'layer': 'control'})
+
+
+def _no_session(store, task, runner, desktop):
+    from . import attention
+    updated = str(task.get('updated') or '')
+    key = '%sorphan:%s' % (KEY, task['id'])
+    if store.preference(key) == updated:
+        return 'no_session'
+    store.preference(key, updated)
+    shown = attention.deliver(store, task, 'Orbit: task %s has work left and no session working on it: %s'
+                              % (task['id'], _left(task)), runner, attention.desktop_command if desktop is None else desktop)
+    with store.db:
+        store._event(task['id'], 'patrol_outcome', {'session': None, 'outcome': 'no_session', 'shown': shown, 'layer': 'control'})
+    return 'no_session_told'
+
+
 def sweep(store, runner=None, at=None, desktop=None):
     """One round over the ledger. Returns [(task_id, session or None, outcome)] for what it looked at."""
     from . import attach, attention, supervision
@@ -189,11 +216,22 @@ def sweep(store, runner=None, at=None, desktop=None):
                                         attention.desktop_command if desktop is None else desktop)
                 results.append((task_id, None, 'told_' + kind if kind else 'waiting'))
                 continue
+            if attention.waiting(store, task):          # a question holding some items: told, and the rest goes on
+                kind = attention.notice(store, task, runner, stamp,
+                                        attention.desktop_command if desktop is None else desktop)
+                if kind:
+                    results.append((task_id, None, 'told_' + kind))
             if not found['resume']:
                 continue
-            for row in store.task_sessions(task_id):
-                if not row['ended']:
-                    results.append((task_id, row['session'], nudge(store, task, row['session'], runner, at, desktop)))
+            sessions = [row['session'] for row in store.task_sessions(task_id) if not row['ended']]
+            if not sessions:
+                # Work left and no live session to send back (2026-12-07 11:37: a task attached from another session's
+                # checkout had none): the user is told once per idle stretch instead of nothing happening.
+                results.append((task_id, None, _no_session(store, task, runner, desktop)))
+            for session in sessions:
+                outcome = nudge(store, task, session, runner, at, desktop)
+                _keep_outcome(store, task_id, session, outcome)
+                results.append((task_id, session, outcome))
         except Exception as error:  # noqa: BLE001 - one task's trouble never ends the round for the others
             results.append((task_id, None, 'error: ' + repr(error)[:160]))
     try:                                                 # the account in use, before it runs out (accounts.py)
@@ -224,7 +262,7 @@ def run_forever(home, interval=INTERVAL, sleep=time.sleep, rounds=None):
             with store.lock('patrol'):
                 for task_id, session, outcome in sweep(store):
                     if outcome in ('continued', 'told', 'gave_up', 'notify_only', 'send_failed', 'not_submitted') or \
-                            outcome.startswith(('told_', 'error', 'idle_closed')):
+                            outcome.startswith(('told_', 'error', 'idle_closed', 'no_session_told')):
                         print('%s patrol %s %s %s' % (time.strftime('%Y-%m-%d %H:%M:%S'), task_id, session or '-', outcome),
                               file=sys.stderr, flush=True)
                 try:                                     # what each heavy command takes here (machine.py)

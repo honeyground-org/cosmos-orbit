@@ -146,6 +146,17 @@ def main():
     for text in ('<task-notification>\n<task-id>b1</task-id>\n<summary>Monitor event</summary>\n</task-notification>',
                  '<system-reminder>x</system-reminder>', '<local-command-caveat>x</local-command-caveat>', '<command-name>/model</command-name>'):
         check('system: ' + text[:24].replace('\n', ' '), requirements.classify(text) == 'system')
+    # Codex Desktop's own requests (2026-12-03..07: 6 tasks opened for them), with their real openings
+    suggested = ('This is an app-generated request for a suggested next user message. The user did not write this message.\n\n'
+                 'Your suggestion will appear in the user\'s empty message composer.')
+    overview = ('# Overview\n\nGenerate 0 to 3 hyperpersonalized suggestions for what this user can do with Codex in this local '
+                'project: /tmp/x\n\nGet an understanding of the user\'s intent')
+    for text in (suggested, overview):
+        check('system: Codex Desktop\'s own request: ' + text[:30].replace('\n', ' '), requirements.classify(text) == 'system',
+              requirements.classify(text))
+    for text in ('This is an app idea: build a shared calendar for friends.', '# Overview\nWrite the overview section of the README.'):
+        check('…the user\'s words that open the same way stay a requirement (control): ' + text[:24],
+              requirements.classify(text) == 'requirement', requirements.classify(text))
 
     print('①-b host notifications never create or change a task')
     root0 = make_repo(base, 'repo-notify')
@@ -162,6 +173,14 @@ def main():
     store.enqueue(t0['id'], note, None)
     t0 = attach.drain_inbox(store, t0)
     check('queued notification is consumed and ignored', not store.inbox(t0['id']) and not t0['data'].get('requirements_pending'))
+    root_app = make_repo(base, 'repo-app-suggest')
+    attach.set_switch(store, 'on', root_app)
+    for i, text in enumerate((suggested, overview)):
+        attach.handle(store, 'prompt', {'cwd': str(root_app), 'session_id': 'app%d' % i, 'prompt': text}, 'codex')
+    check("Codex Desktop's own requests open no task in the folder", attach.current_task(store, root_app) is None)
+    attach.handle(store, 'prompt', {'cwd': str(root0), 'session_id': 'n1', 'prompt': suggested}, 'codex')
+    t0 = store.get(t0['id'])
+    check('…nor change the task a session works on', not t0['data'].get('requirements_pending') and len(t0['data']['prompts']) == 1)
 
     print('①-c an addition past the item guide is saved, and the executor is told out loud')
     full = attach.create(store, make_repo(base, 'item-limit'), 'Build the report export with tests and docs', 'claude', 'limit')

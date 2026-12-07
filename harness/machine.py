@@ -464,6 +464,23 @@ def gate(home, host, payload, environ=None, probe=None, now=None):
         store.close()
 
 
+def wake_blocked(home, probe=None, environ=None):
+    """True when not even one line may be typed into an idle session: critical memory pressure or a nearly full disk.
+    'warn' only holds back heavy commands (the PreToolUse guard refuses those whatever woke the session). Measured
+    2026-12-07: this Mac read 'warn' through the working day (466 heavy commands refused in seven days), and the patrol,
+    which stood down on 'warn' (tight), continued no session at all in those seven days."""
+    env = os.environ if environ is None else environ
+    if not enabled(home) or str(env.get(ENV, '')).lower() in ('off', '0', 'no', 'false'):
+        return False
+    measured = probe.get('snapshot') if probe else snapshot(home)
+    if not measured:
+        return False
+    if measured['pressure'] == 'critical':
+        return True
+    disk = measured.get('disk_free')
+    return disk is not None and disk < measured['total'] * DISK_SHARE
+
+
 def tight(home, probe=None, environ=None):
     """True when Orbit should not wake an idle session: the kernel reports pressure or the disk is nearly full.
     Unknown is not tight; ORBIT_MACHINE=off in this process's environment (a test) is not tight."""

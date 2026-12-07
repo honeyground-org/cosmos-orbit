@@ -367,7 +367,7 @@ def run(base):
     supervision.configure(store, 'auto')
     tid = open_task(store, root, 'S-W', 'Make the Parquet export robust for empty input')
     pane = Pane(EMPTY)
-    with patch.object(machine, 'snapshot', return_value=snap(14 * GB, 'warn')):
+    with patch.object(machine, 'snapshot', return_value=snap(14 * GB, 'critical')):   # 'warn' wakes (2026-12-07)
         out = mine(patrol.sweep(store, pane, at=time.time() + LATER, desktop=False), tid)
     check('the round: machine_busy under pressure, nothing typed, nobody told', out == ['machine_busy']
           and not pane.typed() and not pane.notices(), (out, pane.sent))

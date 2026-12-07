@@ -33,6 +33,10 @@ def _short(text, limit):
 def question(task):
     """The question the task waits on, as the manager reads it."""
     data = task['data']
+    from .attach import open_asks
+    asks = open_asks(data)
+    if asks:
+        return asks[-1]['text']
     return (data.get('reason') or (data.get('executor_result') or {}).get('question')
             or (data.get('requirements_pending') or {}).get('text') or 'see the brief')
 
@@ -43,7 +47,9 @@ def waiting(store, task):
     from .manager import diagnose
     if task['data'].get('mode') != 'attached' or task['status'] in CLOSED:
         return False
-    return diagnose(task, paused=store.paused(task['id']))['reason'] == 'waiting_for_user'
+    from .attach import open_asks
+    # A question that holds only some items (claim --question --blocks) waits for the user too, while the rest goes on.
+    return diagnose(task, paused=store.paused(task['id']))['reason'] == 'waiting_for_user' or bool(open_asks(task['data']))
 
 
 def mark(task):

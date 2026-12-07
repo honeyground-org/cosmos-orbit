@@ -1506,9 +1506,9 @@ def handoff_lines(data, prefix, tid, closed=False, digest=False):
             lines.append('HANDOFF READY, but the automatic /clear did not take effect (%d attempts): ask the user to type '
                          '/clear; the request they made is carried over to the fresh session.' % attempts(state))
         elif state.get('state') in ('checkpointed', 'told'):
-            lines.append('HANDOFF READY: checkpoint saved. Orbit cannot clear this session itself: the user types /clear '
-                         '(Claude Code) or /new (Codex) and the fresh session takes this task over; otherwise the next '
-                         'automatic compaction closes the handoff.')
+            lines.append('HANDOFF READY: checkpoint saved. Orbit cannot clear this session itself, so keep working on the '
+                         'next item (do not end the turn to wait): the next automatic compaction closes the handoff, '
+                         'or the user types /clear (Claude Code) or /new (Codex) and the fresh session takes this task over.')
     carried = data.get('carried_prompt') or {}
     if carried.get('consumed_at') and not digest:
         carried = {}                                     # the turn that did it is over (carried_turn)
