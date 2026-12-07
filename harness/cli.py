@@ -284,6 +284,8 @@ def main(argv=None):
     claim_cmd.add_argument('--summary', default='')
     claim_cmd.add_argument('--remaining', action='append', default=[])
     claim_cmd.add_argument('--question', default='')
+    claim_cmd.add_argument('--blocks', nargs='+', metavar='D', help='With --question: the D items that need the answer '
+                           '(the others go on while the user is told), or all')
     claim_cmd.add_argument('--wait', action='store_true', help='Run the independent review now instead of in the background worker')
     claim_cmd.add_argument('--keep', metavar='WHY', help='The request changed but the items still cover it: say why; the list is '
                                                           'confirmed and the claim made in one step')
@@ -291,6 +293,9 @@ def main(argv=None):
                            help='Background the user may need at this stop (up to 5): shown as one line; a card on request')
     claim_cmd.add_argument('--add', action='append', default=[], metavar='TEXT',
                            help='Add a result goal the changed request needs, then claim (repeatable)')
+    asks_cmd = sub.add_parser('asks', help='Every question waiting for your answer, across sessions: where, since when, '
+                              'what it holds, and whether the rest goes on meanwhile')
+    asks_cmd.add_argument('--json', action='store_true')
     follow_cmd = sub.add_parser('followup', help='Background cards of a stop: list, show one, hide/restore a concept, set the mode')
     follow_cmd.add_argument('n', nargs='?', type=int, help='Show card N')
     follow_cmd.add_argument('--task', help='Task ID (default: the task attached to this checkout)')
@@ -682,6 +687,8 @@ def main(argv=None):
             task = set_done(store, args.id, args.text, 'user' if args.user else 'executor', args.add, args.keep, args.checks,
                             args.drop, [tuple(r) for r in args.replace], args.goal, args.because, args.rewrite)
             result = show(task)
+            from .attach import follow_ledger
+            follow_ledger(store, args.id)
             result['done_rev'] = task['data'].get('done_rev')
             result['revision'] = (task['data'].get('done_history') or [None])[-1]
             from .requirements import guide_notice
@@ -692,17 +699,62 @@ def main(argv=None):
         elif args.command == 'evidence':
             from .attach import record_evidence, evidence_hints
             entry = record_evidence(store, args.id, args.item, args.note, args.argv_json, args.file, cwd=args.cwd)
+            from .attach import follow_ledger
+            follow_ledger(store, args.id)
             result = {'id': args.id, 'item': args.item, 'recorded': entry}
             hints = evidence_hints(entry)
             if hints:
                 result['warning'] = hints
+        elif args.command == 'asks':
+            from .attach import asks_list
+            import datetime as _dt
+            rows = asks_list(store)
+            if args.json:
+                print(json.dumps(rows, ensure_ascii=False, indent=2))
+            else:
+                nowt = _dt.datetime.now(_dt.timezone.utc)
+                for row in rows:
+                    try:
+                        mins = int((nowt - _dt.datetime.fromisoformat(row['at'])).total_seconds() // 60)
+                    except ValueError:
+                        mins = 0
+                    age = '%d분' % mins if mins < 120 else '%d시간' % (mins // 60)
+                    print('• %s 전 · %s (%s%s) · %s · %s%s' % (
+                        age, row['where'], row['task'], (' · 세션 ' + row['session'][:8]) if row.get('session') else '', ('막는 항목 ' + ' '.join(row['holds'])) + (' · 나머지는 진행 중' if row['goes_on'] else ' · 작업 대기'),
+                        row['question'], ' (같은 질문 %d번 더)' % row['repeats'] if row['repeats'] else ''))
+                if not rows:
+                    print('답을 기다리는 질문이 없습니다.')
+            return 0
         elif args.command == 'claim':
             from .attach import claim, run_verification
             from .recovery import ensure_worker
             settle = {'add': args.add, 'keep': args.keep} if (args.keep is not None or args.add) else None
             from .followup import parse_concept
             concepts = [parse_concept(raw) for raw in args.concept]
-            task = claim(store, args.id, args.summary, args.remaining, args.question, settle=settle, concepts=concepts)
+            task = claim(store, args.id, args.summary, args.remaining, args.question, settle=settle, concepts=concepts,
+                         blocks=args.blocks, require_blocks=True)
+            from .attach import follow_ledger
+            follow_ledger(store, args.id)
+            from .attach import open_asks, same_question
+            asked = next((a for a in reversed(open_asks(task['data'])) if same_question(a['text'], args.question)), None) \
+                if args.question.strip() else None
+            if asked and asked.get('repeated_at') and asked['repeated_at'] >= (task['data'].get('claimed_at') or ''):
+                print('Already asked at %s and not answered yet; the user was told then. Do not ask again: %s'
+                      % (asked['at'][11:16] + ' UTC', (task['data'].get('objective_progress') or {}).get('next_action', '')[:300]
+                         if task['status'] == 'working' else 'the task waits for the answer.'), file=sys.stderr)
+            elif asked and task['status'] == 'working':
+                from . import attention
+                try:
+                    shown = attention.deliver(store, task, 'Orbit: %s asks you (the work goes on meanwhile): %s'
+                                              % (task['id'], asked['text'][:200]))
+                    from . import voice
+                    if voice.announce(store, '질문이 하나 있어요. 일은 계속하고 있어요.'):
+                        shown.append('voice')
+                except Exception as error:  # noqa: BLE001 - the question is recorded; patrol tells it again
+                    shown = ['failed: %r' % (error,)]
+                print('Question recorded (holds %s); the user is told (%s). Continue now: %s'
+                      % (' '.join(asked['blocks']), ', '.join(shown) or 'next patrol round',
+                         task['data']['objective_progress']['next_action'][:300]), file=sys.stderr)
             from .attach import blind_items, REVIEW_HINT
             from .requirements import guide_notice
             # the claim's own --add revision is the latest row; advice only, the claim went through
