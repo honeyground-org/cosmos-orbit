@@ -22,6 +22,9 @@ engine, a fake listening engine, a fake player and a fake say; nothing is said a
    naming the list), status shows it, the real Stop hook reads with it, voice say --voice tries one for a line, ""
    goes back to its own; voice voices lists them by number, voice try N… reads one line in each in order, --voice
    takes the number; control: with say reading, --voice sets say's voice
+⑫ fetched once, then on this Mac only: install's prepare step runs online, its check and every use offline
+   (HF_HUB_OFFLINE); a reading engine without its model: say reads, hooks.log names the install; a listening one:
+   ModelMissing; supertonic and whisper keep their Hugging Face files in their own folders; control: another failure
 """
 import json
 import os
@@ -409,6 +412,68 @@ check('⑩ control: a short command said is kept', heard_text == '루미 위젯�
 check('⑩ whisper writes JSON with word probabilities',
       '--word-timestamps' in voice_engines.ENGINES['whisper']['transcribe']
       and 'json' in voice_engines.ENGINES['whisper']['transcribe'])
+
+# ⑫ fetched once, then on this Mac only
+PROBE = script(WORK / 'probe-tts', '''
+import json, os, sys, wave
+out = sys.argv[1]
+with open(os.environ['FAKE_LOG'], 'a') as log:
+    log.write(json.dumps({'who': 'probe', 'offline': os.environ.get('HF_HUB_OFFLINE')}) + '\\n')
+if os.environ.get('PROBE_GONE'):
+    sys.stderr.write('LocalEntryNotFoundError: Cannot find an appropriate cached snapshot folder for the specified '
+                     'revision on the local disk and outgoing traffic has been disabled.\\n')
+    sys.exit(1)
+with wave.open(out, 'wb') as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000); w.writeframes(b'\\x01\\x00' * 1600)
+''')
+own('probe', kind='tts', speak=[PROBE, '{wav}', '{text}'],
+    prepare=[[sys.executable, '-c', "import os; open('{dir}/prepare-env', 'w').write(os.environ.get('HF_HUB_OFFLINE') "
+              "or 'online')"]])
+reset()
+done = cli('install', 'probe')
+probe_dir = voice_engines.folder(home, 'probe')
+check('⑫ install is where it fetches: its prepare step runs online', done.returncode == 0
+      and (probe_dir / 'prepare-env').read_text() == 'online', done.stdout + done.stderr)
+got = events(1)
+check('⑫ and its check runs offline, as every use does (a model not all fetched fails here, not later)',
+      [e.get('offline') for e in got if e['who'] == 'probe'] == ['1'], got)
+reset()
+hook('stop', dict(STOP, session_id='e-12'))
+got = events(2)
+check('⑫ the real Stop hook reads with it offline', [e.get('offline') for e in got if e['who'] == 'probe'] == ['1'],
+      got)
+reset()
+hook('stop', dict(STOP, session_id='e-13'), PROBE_GONE='1')
+got = events(2)
+check('⑫ its model gone: say reads the line (nothing fetched)', [e['who'] for e in got if e['who'] == 'say'] == ['say'],
+      got)
+check('⑫ and hooks.log names the missing model and the install', 'has no model on this Mac' in
+      (home / 'hooks.log').read_text() and 'voice install probe' in (home / 'hooks.log').read_text())
+cli('remove', 'probe')
+for name in ('supertonic', 'whisper'):
+    env = voice_engines._run_env(home, name, voice_engines.ENGINES[name])
+    check('⑫ %s runs offline, its Hugging Face files in its own folder (voice remove leaves nothing)' % name,
+          env.get('HF_HUB_OFFLINE') == '1' and env.get('HF_HOME', '').startswith(str(voice_engines.folder(home, name))),
+          env)
+GONE_STT = script(WORK / 'gone-stt', '''
+import sys
+sys.stderr.write('LocalEntryNotFoundError: Cannot find an appropriate cached snapshot folder for the specified revision '
+                 'on the local disk and outgoing traffic has been disabled.\\n')
+sys.exit(1)
+''')
+caught = []
+for argv in ([GONE_STT, '{audio}', '{out}'], [FAKE_STT, '{audio}', '{out}']):
+    try:
+        voice_engines.transcribe({'name': 'whisper', 'argv': argv, 'env': {'FAKE_STT_FAIL': '1'}}, WORK / 'spoken.wav',
+                                 True, WORK / 'stt7')
+        caught.append(None)
+    except RuntimeError as error:
+        caught.append(error)
+check('⑫ a listening engine without its model: ModelMissing, naming the engine and the install',
+      isinstance(caught[0], voice_engines.ModelMissing) and caught[0].engine == 'whisper'
+      and 'voice install whisper' in str(caught[0]), repr(caught[0]))
+check('⑫ control: another failure is not called a missing model', isinstance(caught[1], RuntimeError)
+      and not isinstance(caught[1], voice_engines.ModelMissing), repr(caught[1]))
 
 # the real round trip, when a home with them installed is named
 REAL = os.environ.get('ORBIT_VOICE_REAL_HOME')

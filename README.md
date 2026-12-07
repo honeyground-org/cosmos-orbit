@@ -1174,6 +1174,16 @@ or writes. A chosen engine that is missing or fails is read by `say`, never sile
 are in `harness/voice_engines.py`; checked by `tests/verify_voice_engines.py` (fake engines, player and say through the
 real hooks; `ORBIT_VOICE_REAL_HOME` adds the real supertonic → whisper round trip).
 
+Only `voice install` goes online. An installed engine runs offline (`HF_HUB_OFFLINE=1`; measured 2026-12-07,
+mlx-whisper otherwise asked huggingface.co for its files on every transcription, and with its model folder emptied
+started fetching the 1.6 GB again in the middle of a listening): a model gone from the disk fails in about a second,
+the reader falls back to `say`, and the listener says "받아쓰기 모델이 이 맥에 없어요 … 인스톨 위스퍼를 다시 실행해 주세요".
+Off is off at once: `voice off` stops the line being read; `voice hotkey off` also ends a listening or a conversation
+the shortcut started (cancelled, nothing sent, the microphone closed); `voice remove NAME` deletes everything the
+engine wrote (its Hugging Face files stay in its folder) and, for the listening engine in use, turns this home's
+shortcut off so its keys go back to other apps. Unused costs nothing: the installer sets up no engine, no shortcut and
+no microphone; the shortcut, once on, waits with about 17 MB and no CPU (measured: 0.34 s of CPU in three days).
+
 A short prompt that only asks to move, typed or dictated (Claude Code's `/voice`, the Mac's dictation), moves the
 screen and the keyboard in cmux instead of reaching the model: "루미 위젯으로 옮겨 줘" (a workspace by its sidebar
 name), "3번으로 가" (its place from the top), "AEO 프롬프트 최적화로 옮겨" (a pane by its tab title), "옆 칸으로",
@@ -1205,15 +1215,31 @@ What was done is said in a few words, unless Orbit's voice is off. A short sound
 closing. Nothing heard is not written down at all (Whisper writes "시청해 주셔서 감사합니다" for a quiet room).
 
 ```bash
-cosmos-orbit voice hotkey on                 # a login item: ctrl+shift+space anywhere calls it (--key option+cmd+f19, …)
+cosmos-orbit voice hotkey on                 # a login item: option+space anywhere calls it (--key option+cmd+f19, …)
+cosmos-orbit voice listen auto               # built in: the press chooses (below)
 cosmos-orbit voice listen hold               # hold: heard while the keys are held (a short tap listens on as listen)
-cosmos-orbit voice listen listen             # listen (built in): one press, heard until the words end; press again to stop
+cosmos-orbit voice listen listen             # listen: one press, heard until the words end; press again to stop
+cosmos-orbit voice listen continuous         # continuous: one press starts the conversation, the next ends it
 cosmos-orbit voice hotkey status | off
 ```
 
-The way it listens is also said, to any session: "올빗 듣기 홀드로", "듣기 방식 리슨으로". It goes no further than Orbit and
-applies from the next press. The shortcut is registered with macOS's own hot keys: no Accessibility or Input Monitoring
-permission, nothing else typed is seen; another app already using the keys is reported by `voice hotkey status`.
+Two keys, option+space (ctrl+space is macOS's input source switch, cmd+space is Spotlight). Built in, the press
+chooses how to listen, so nothing has to be set first:
+
+| Press | What it does |
+|---|---|
+| a short tap | listens once: the words, then a quiet moment, and they are sent |
+| held | listens while held; letting go sends the words |
+| two taps | the conversation: each stretch of words is sent, until one more press or "그만 들어" |
+| a press while it listens | ends it now (the words said so far are sent) |
+
+A tap is timed on the keys (shorter than 0.4 s), not by the sound recorded, and every press starts listening at once,
+so no word is lost while it is decided; the second tap of a double tap (within 0.5 s) cancels the first one's
+listening, with nothing written down or sent. The way it listens is also said, to any session: "올빗 듣기 자동으로",
+"올빗 듣기 홀드로", "듣기 방식 리슨으로". It goes no further than Orbit and applies from the next press. Keys another app
+already holds are not taken: `voice hotkey status` says so, and Orbit says it aloud, since a login item started at
+login has no terminal. The shortcut is registered with macOS's own hot keys: no Accessibility or Input Monitoring
+permission, nothing else typed is seen.
 Checked by `tests/verify_listen.py` (fake sound levels, engine and cmux; `ORBIT_LISTEN_REAL=1` presses a real shortcut
 through System Events and sees the listening it starts).
 
