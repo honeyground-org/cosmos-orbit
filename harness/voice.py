@@ -982,6 +982,8 @@ def configure(store, scope, session=None, mode=None, voice=None, sentences=None,
         changed['settings_file'] = str(settings_path(store))
     if reset:
         changed['reset'] = True
+    if changed.get('mode') == 'off':                   # off is quiet now, not after the line being read
+        changed['stopped'] = stop(store.home, session if scope == 'session' else None)
     return changed
 
 

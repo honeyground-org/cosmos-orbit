@@ -27,6 +27,16 @@ written back by Whisper large-v3-turbo:
   whisper large-v3-turbo (mlx-whisper): 5 s of speech written in 3.1 s as a process, most of it loading the model.
 Supertonic's repository was archived in 2026-09 (Supertone dissolved); the MIT code and the open weights keep
 working, and another engine is one entry away.
+
+Fetched once, then on this Mac only (the user, 2026-12-07: "외부 모델도 다운받아서 실행을 해야 하는 거잖아? 따라서
+온오프 및 미사용해도 문제가 없어야 하는거지."). Only `voice install` goes online. An installed engine runs with
+RUN_OFFLINE: measured 2026-12-07, mlx-whisper asked huggingface.co for its 4 files on every transcription, and with
+its model folder emptied it started fetching the 1.6 GB again in the middle of a listening (supertonic likewise, 26
+files); offline it reads from its folder (2.6 s, the same words) and a missing model fails in about 2 s, raised as
+ModelMissing so the listener says to install it again and the reader falls back to say. Every file an engine writes
+stays in its folder (HF_HOME for supertonic too, whose Hugging Face logs went to ~/.cache), so `voice remove` leaves
+nothing behind; removing the listening engine in use also turns this home's shortcut off (hotkey.py), giving the keys
+back to other apps.
 """
 import json
 import os
@@ -39,6 +49,9 @@ import sys
 import time
 
 KINDS = ('tts', 'stt')
+RUN_OFFLINE = {'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'}   # what an installed engine runs with: no fetching
+MISSING = re.compile(r'outgoing traffic has been disabled|cached snapshot folder|LocalEntryNotFound|'
+                     r'offline mode is enabled', re.I)                # Hugging Face's words for "not on this disk"
 PYTHONS = ('python3.13', 'python3.12', 'python3.11', 'python3.10')
 CHECK_LINE = '올빗 음성 엔진을 설치했어요.'
 CHECK_HEARD = '올빗 듣기 시험입니다.'
@@ -48,7 +61,7 @@ ENGINES = {
     'supertonic': {
         'kind': 'tts', 'title': 'Supertonic 3: on-device neural voice, Korean among its 31 languages',
         'license': 'MIT code, OpenRAIL-M weights', 'size': 'about 0.5 GB', 'python': '>=3.10',
-        'packages': ['supertonic==1.3.1'], 'env': {'SUPERTONIC_CACHE_DIR': '{dir}/models'},
+        'packages': ['supertonic==1.3.1'], 'env': {'SUPERTONIC_CACHE_DIR': '{dir}/models', 'HF_HOME': '{dir}/hf'},
         'prepare': [['{bin}/supertonic', 'download']],
         'speak': ['{bin}/supertonic', 'tts', '{text}', '-o', '{wav}', '--lang', '{lang}', '--voice', '{voice}'],
         'voice': 'F1', 'voices': ['F1', 'F2', 'F3', 'F4', 'F5', 'M1', 'M2', 'M3', 'M4', 'M5'], 'ext': 'wav',
@@ -114,6 +127,26 @@ def _env(home, name, spec):
     return {key: fill([value], base)[0] for key, value in (spec.get('env') or {}).items()}
 
 
+def _run_env(home, name, spec):
+    """What the engine runs with once installed: its own env, offline (only `voice install` fetches)."""
+    return dict(_env(home, name, spec), **RUN_OFFLINE)
+
+
+class ModelMissing(RuntimeError):
+    """The engine ran offline and its model is not on this Mac: `cosmos-orbit voice install NAME` fetches it again."""
+
+
+def _failed(run, done):
+    said = (done.stderr or done.stdout or '').strip()[-300:]
+    name = run.get('name')
+    if MISSING.search(done.stderr or '') or MISSING.search(done.stdout or ''):
+        missing = ModelMissing('%s has no model on this Mac (it runs offline; cosmos-orbit voice install %s fetches it '
+                               'again): %s' % (name, name, said))
+        missing.engine = name
+        return missing
+    return RuntimeError('%s failed (exit %s): %s' % (name, done.returncode, said))
+
+
 def machine():
     return '%s-%s' % (sys.platform, platform.machine())
 
@@ -161,7 +194,7 @@ def runner(store, kind, section=None):
         return None
     base = _base(store.home, name, spec)
     return {'name': name, 'kind': kind, 'argv': fill(spec.get('speak' if kind == 'tts' else 'transcribe') or [], base),
-            'env': _env(store.home, name, spec), 'ext': spec.get('ext') or 'wav', 'voice': spec.get('voice') or '',
+            'env': _run_env(store.home, name, spec), 'ext': spec.get('ext') or 'wav', 'voice': spec.get('voice') or '',
             'voice_other': spec.get('voice_other') or spec.get('voice') or '', 'voices': list(spec.get('voices') or [])}
 
 
@@ -205,8 +238,7 @@ def render(run, text, korean, where, timeout=60):
             out.unlink()
         except OSError:
             pass
-        raise RuntimeError('%s failed (exit %s): %s' % (run.get('name'), done.returncode,
-                                                         (done.stderr or done.stdout or '').strip()[-300:]))
+        raise _failed(run, done)
     return out
 
 
@@ -243,8 +275,8 @@ def transcribe(run, audio, korean=True, where=None, timeout=120, details=None):
     written = sorted(where.glob('*.txt'))
     as_json = sorted(where.glob('*.json'))
     if done.returncode != 0 or not (written or as_json):
-        raise RuntimeError('%s failed (exit %s): %s' % (run.get('name'), done.returncode,
-                                                         (done.stderr or done.stdout or '').strip()[-300:]))
+        shutil.rmtree(where, ignore_errors=True)
+        raise _failed(run, done)
     if as_json:
         try:
             text, dropped = heard_of(json.loads(as_json[0].read_text(encoding='utf-8')))
@@ -307,7 +339,7 @@ def check(home, name, spec, where):
     base = _base(home, name, spec)
     started = time.time()
     if spec.get('kind') == 'tts':
-        run = {'name': name, 'argv': fill(spec['speak'], base), 'env': _env(home, name, spec),
+        run = {'name': name, 'argv': fill(spec['speak'], base), 'env': _run_env(home, name, spec),
                'ext': spec.get('ext') or 'wav', 'voice': spec.get('voice') or '', 'voice_other': spec.get('voice') or ''}
         out = render(run, CHECK_LINE, True, where)
         size = out.stat().st_size
@@ -321,7 +353,7 @@ def check(home, name, spec, where):
     if not sample.exists():
         return {'skipped': 'macOS say made no Korean sample (no Korean voice?)'}
     started = time.time()
-    run = {'name': name, 'argv': fill(spec['transcribe'], base), 'env': _env(home, name, spec)}
+    run = {'name': name, 'argv': fill(spec['transcribe'], base), 'env': _run_env(home, name, spec)}
     heard = transcribe(run, sample, True, where)
     return {'said': CHECK_HEARD, 'heard': heard, 'seconds': round(time.time() - started, 2)}
 
@@ -402,11 +434,20 @@ def remove(store, name):
         raise ValueError('No engine named %r; there are: %s' % (name, ', '.join(sorted(specs))))
     if spec.get('builtin'):
         raise ValueError('%s is built in; choose another with cosmos-orbit voice use NAME' % name)
+    kind = spec.get('kind')
+    chosen = _section(store).get(kind) == name
+    released = None
+    if chosen and kind == 'stt':                        # nothing left to listen with: this home's shortcut goes off
+        from . import hotkey, listen                    # (the keys back to other apps) and no listening runs on it
+        released = hotkey.release(store)
+        listen.end_all(store.home)
+    elif chosen and kind == 'tts':
+        from .voice import stop
+        stop(store.home)                                # not deleted under a line being read
     where = folder(store.home, name)
     existed = where.exists()
     if existed:
         shutil.rmtree(where)
-    kind = spec.get('kind')
 
     def apply(section):
         if section.get(kind) == name:
@@ -414,8 +455,11 @@ def remove(store, name):
         if name in (section.get('remote_ok') or []):
             section['remote_ok'] = [n for n in section['remote_ok'] if n != name]
     update_settings(store, apply, 'voice')
-    return {'removed': name, 'deleted': str(where) if existed else None,
-            'now': {kind: selected(_section(store), kind)}}
+    result = {'removed': name, 'deleted': str(where) if existed else None,
+              'now': {kind: selected(_section(store), kind)}}
+    if released is not None:
+        result['hotkey'] = released
+    return result
 
 
 def listing(store):

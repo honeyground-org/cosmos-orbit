@@ -212,6 +212,16 @@ def how_now(store):
     return how_value(section.get('listen')) if how_value(section.get('listen')) in SHORTCUT_HOWS else BUILT_IN_HOW
 
 
+SAID_ENGINES = {'whisper': '위스퍼'}
+
+
+def missing_line(error):
+    """What is said when the listening engine's model is not on this Mac (voice_engines.ModelMissing)."""
+    name = getattr(error, 'engine', None) or 'whisper'
+    return ('받아쓰기 모델이 이 맥에 없어요. 터미널에서 코스모스 올빗 보이스 인스톨 %s를 다시 실행해 주세요.'
+            % SAID_ENGINES.get(name, name))
+
+
 def stop_file(home, pid=None):
     return Path(home) / 'voice' / ('listen.%d.stop' % (pid or os.getpid()))
 
@@ -233,13 +243,29 @@ def running(home):
     return found
 
 
-def stop_all(home):
-    """Ask every listening recording now to end (`cosmos-orbit listen --stop`, "그만 들어"): how many were asked."""
+def stop_all(home, why='stop'):
+    """Ask every listening recording now to end (`cosmos-orbit listen --stop`, "그만 들어"): how many were asked.
+    why is the stop word: stop sends what was heard, cancel drops it."""
     asked = 0
     for pid, _ in running(home):
-        stop_file(home, pid).write_text('stop')
+        stop_file(home, pid).write_text(why)
         asked += 1
     return asked
+
+
+def end_all(home, why='cancel', wait=3.0):
+    """Every listening ended, nothing sent (the shortcut turned off, the listening engine removed), waiting up to
+    wait seconds for their microphones to close: {'listening_ended': asked} and the pids still running, if any."""
+    asked = stop_all(home, why)
+    deadline = time.monotonic() + (wait if asked else 0)
+    left = running(home)
+    while left and time.monotonic() < deadline:
+        time.sleep(.1)
+        left = running(home)
+    result = {'listening_ended': asked}
+    if left:
+        result['still_listening'] = [pid for pid, _ in left]
+    return result
 
 
 def start_detached(home, how='continuous', environ=None):
@@ -451,6 +477,10 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
     folder = Path(tempfile.mkdtemp(prefix='listen.', dir=str(home / 'voice')))
     try:
         heard = transcriber(write_wav(folder / 'heard.wav', pcm))
+    except voice_engines.ModelMissing as error:         # offline, its model gone: never fetched in the middle
+        line = missing_line(error)
+        speak(line)
+        return dict(result, did='no model', said=line, reason=str(error))
     except RuntimeError as error:
         line = '받아 적지 못했어요.'
         speak(line)
@@ -478,12 +508,12 @@ def converse(store, environ, source, stopped, transcriber, speak, typer=None, co
     TAIL after, what is heard is dropped: its own words and answers read aloud are not taken as yours."""
     import queue
     import threading
-    from . import voice
+    from . import voice, voice_engines
     from .store import Store
     home = Path(store.home)
     speaking = speaking or (lambda: voice.speaking(home))
     jobs, done = queue.Queue(), []
-    ended = threading.Event()
+    ended, broken = threading.Event(), threading.Event()
 
     def worker():
         own = Store(home)                               # the store's connection stays in its own thread
@@ -494,6 +524,12 @@ def converse(store, environ, source, stopped, transcriber, speak, typer=None, co
                     return
                 try:
                     heard = ' '.join(str(transcriber(write_wav(_slot(home) / 'heard.wav', pcm)) or '').split())
+                except voice_engines.ModelMissing as error:  # every turn would fail the same way: said once, ended
+                    line = missing_line(error)
+                    done.append({'did': 'no model', 'said': line, 'reason': str(error)})
+                    broken.set()
+                    speak(line)
+                    return
                 except RuntimeError as error:
                     done.append({'did': 'not written', 'reason': str(error)})
                     continue
@@ -525,6 +561,9 @@ def converse(store, environ, source, stopped, transcriber, speak, typer=None, co
             if ended.is_set():
                 why = 'said stop'
                 break
+            if broken.is_set():
+                why = 'no model'
+                break
             checked += 1
             if checked % 4 == 1:                        # five times a second is enough to hear Orbit start talking
                 busy = speaking()
@@ -547,6 +586,8 @@ def converse(store, environ, source, stopped, transcriber, speak, typer=None, co
     thread.join(timeout=180)
     if ended.is_set():
         why = 'said stop'
+    elif broken.is_set():
+        why = 'no model'
     cue('stop', play)
     if why != 'said stop':
         speak('대화 모드를 껐어요.')

@@ -326,14 +326,32 @@ def install(store, key=None, environ=None):
 
 
 def uninstall(store):
-    from . import service
+    """Off: the login item stopped and gone, then every listening it started ended without sending anything (a
+    conversation started by a double tap would otherwise keep the microphone with no key left to end it)."""
+    from . import listen, service
     removed = service._launchd_bootout(LABEL) if sys.platform == 'darwin' else False
     try:
         _plist().unlink()
         removed = True
     except OSError:
         pass
-    return {'hotkey': 'off', 'removed': removed}
+    return dict({'hotkey': 'off', 'removed': removed}, **listen.end_all(store.home))
+
+
+def ours(store):
+    """Whether the login item there is this home's (its --home), not another Orbit home's on the same Mac."""
+    try:
+        with _plist().open('rb') as handle:
+            argv = [str(part) for part in plistlib.load(handle).get('ProgramArguments') or []]
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return False
+    here = Path(store.home).expanduser().resolve()
+    return any(argv[i] == '--home' and Path(argv[i + 1]).expanduser().resolve() == here for i in range(len(argv) - 1))
+
+
+def release(store):
+    """This home's shortcut turned off (voice remove of the listening engine): what uninstall did, None if none."""
+    return uninstall(store) if sys.platform == 'darwin' and ours(store) else None
 
 
 def status(store):

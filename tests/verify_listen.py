@@ -22,6 +22,10 @@ item style process registers ctrl+option+cmd+F19, System Events presses it, and 
 ⑥ the shortcut's keys: option+space built in (two keys), ctrl+shift+space and the like; controls: a bare letter or
    space, an unknown key; keys another app holds are noted and said
 ⑦ through the real prompt hook: "올빗 듣기 홀드로" is answered by Orbit (blocked) and set; control: work goes on
+⑭ off means off: the model gone from this Mac is said (install it again), once in a conversation, which ends; the
+   shortcut turned off ends the conversation it started (cancelled); removing the listening engine in use turns this
+   home's shortcut off; voice off stops the line being read; controls: another failure, a listening already gone,
+   another home's shortcut, voice on
 """
 import json
 import os
@@ -543,6 +547,134 @@ if os.environ.get('ORBIT_LISTEN_REAL') == '1' and sys.platform == 'darwin':
     check('REAL the shortcut is registered and a press starts "listen --how hold --from-hotkey" (auto: a hold first)',
           noted.get('registered') is True and 'listen --how hold --from-hotkey' in started,
           (noted, pressed.stderr, log_text[-300:], started))
+
+# ⑭ off means off; a model gone from this Mac is said, never fetched in the middle --------------------------------
+import plistlib  # noqa: E402
+from harness import service, voice_engines  # noqa: E402
+from harness.continuity import update_settings  # noqa: E402
+
+
+def model_gone(path):
+    error = voice_engines.ModelMissing('whisper has no model on this Mac (it runs offline; cosmos-orbit voice install '
+                                       'whisper fetches it again)')
+    error.engine = 'whisper'
+    raise error
+
+
+def engine_fails(path):
+    raise RuntimeError('fake failed (exit 4)')
+
+
+out = go_listen('', transcriber=model_gone)
+check('⑭ the model gone from this Mac: said to install it again (위스퍼), nothing typed or copied',
+      out['did'] == 'no model' and any('인스톨 위스퍼' in s for s in said) and not typed and not copied, (out, said))
+out = go_listen('', transcriber=engine_fails)
+check('⑭ control: another failure is "받아 적지 못했어요"', out['did'] == 'not written' and '받아 적지 못했어요.' in said,
+      (out, said))
+world('A1')
+del said[:], typed[:], copied[:]
+out = listen.converse(store, ENV, iter(talk + talk + talk + tone(ROOM, 1)), lambda: False, model_gone, said.append,
+                      typer=lambda target, steps: typed.append((target['target'], steps)), copy=copied.append,
+                      play=lambda name: None, speaking=lambda: False)
+check('⑭ in a conversation: said once and the conversation ends (every turn would fail the same way)',
+      out['ended'] == 'no model' and sum('인스톨 위스퍼' in s for s in said) == 1 and not typed, (out, said))
+
+PLIST = WORK / 'LaunchAgents' / (hotkey.LABEL + '.plist')
+real_plist, real_bootout = hotkey._plist, service._launchd_bootout
+hotkey._plist = lambda: PLIST
+booted = []
+service._launchd_bootout = lambda label: booted.append(label) or True
+
+
+def login_item(for_home):
+    PLIST.parent.mkdir(parents=True, exist_ok=True)
+    with PLIST.open('wb') as handle:
+        plistlib.dump({'Label': hotkey.LABEL, 'ProgramArguments': ['cosmos-orbit', '--home', str(for_home), 'voice',
+                                                                    'hotkey', 'run']}, handle)
+
+
+LISTENER = '''
+import os, sys, time
+from pathlib import Path
+where, told = Path(sys.argv[1]), Path(sys.argv[2])
+rec, stop = where / ('listen.%d.rec' % os.getpid()), where / ('listen.%d.stop' % os.getpid())
+rec.write_text('continuous')
+deadline = time.time() + 20
+while not stop.exists() and time.time() < deadline:
+    time.sleep(.05)
+told.write_text(stop.read_text() if stop.exists() else 'never asked')
+for path in (stop, rec):
+    if path.exists():
+        path.unlink()
+'''
+
+
+def a_listening(tag):
+    """A process standing for a conversation the shortcut started: it records until its stop file says a word."""
+    told = WORK / ('told-%s.txt' % tag)
+    process = subprocess.Popen([sys.executable, '-c', LISTENER, str(home / 'voice'), str(told)])
+    deadline = time.time() + 5
+    while not listen.recording_file(home, process.pid).exists() and time.time() < deadline:
+        time.sleep(.05)
+    return process, told
+
+
+login_item(home)
+process, told = a_listening('off')
+done = hotkey.uninstall(store)
+process.wait(timeout=10)
+check('⑭ shortcut off: the login item is stopped and gone, and the conversation it started ends cancelled '
+      '(nothing sent, the microphone closed)', not PLIST.exists() and booted == [hotkey.LABEL]
+      and done.get('listening_ended') == 1 and 'still_listening' not in done and told.read_text() == 'cancel',
+      (done, told.read_text() if told.exists() else None))
+gone = subprocess.Popen([sys.executable, '-c', 'pass'])
+gone.wait()
+listen.recording_file(home, gone.pid).write_text('listen')
+done = hotkey.uninstall(store)
+check('⑭ control: a listening already gone is not counted (its leftover record)', done.get('listening_ended') == 0,
+      done)
+listen.recording_file(home, gone.pid).unlink()
+
+EAR = WORK / 'ear-fake'
+EAR.write_text('#!/bin/sh\nexit 0\n')
+EAR.chmod(0o755)
+
+
+def own_ear(section):
+    section.setdefault('engines', {})['earfake'] = {'kind': 'stt', 'transcribe': [str(EAR), '{audio}', '{out}']}
+
+
+update_settings(store, own_ear, 'voice')
+voice_engines.select(store, 'earfake')
+login_item(home)
+process, told = a_listening('remove')
+done = voice_engines.remove(store, 'earfake')
+process.wait(timeout=10)
+check('⑭ removing the listening engine in use turns this home\'s shortcut off (the keys back to other apps) and '
+      'ends the listening', (done.get('hotkey') or {}).get('hotkey') == 'off' and not PLIST.exists()
+      and told.read_text() == 'cancel' and done['now'] == {'stt': None}, done)
+voice_engines.select(store, 'earfake')
+login_item(WORK / 'another-home')
+done = voice_engines.remove(store, 'earfake')
+check('⑭ control: another Orbit home\'s shortcut on the same Mac is left on', PLIST.exists() and 'hotkey' not in done,
+      done)
+PLIST.unlink()
+hotkey._plist, service._launchd_bootout = real_plist, real_bootout
+
+speaker = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)
+(voice._dir(home) / ('%s.%d.pid' % (voice._slug('s-off'), speaker.pid))).write_text(str(speaker.pid))
+voice.configure(store, 'global', mode='on')
+time.sleep(.3)
+kept_on = speaker.poll() is None
+changed = voice.configure(store, 'global', mode='off')
+try:
+    speaker.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    speaker.kill()
+check('⑭ voice off: the line being read stops now, not at its end', changed.get('stopped') == 1
+      and speaker.returncode is not None, changed)
+check('⑭ control: voice on leaves it reading', kept_on)
+voice.configure(store, 'global', mode='auto')
 
 store.close()
 # ⑬ outside cmux (a login item) with cmux's own setting untouched: a pane's pass, kept by the hook, is lent

@@ -1174,6 +1174,16 @@ or writes. A chosen engine that is missing or fails is read by `say`, never sile
 are in `harness/voice_engines.py`; checked by `tests/verify_voice_engines.py` (fake engines, player and say through the
 real hooks; `ORBIT_VOICE_REAL_HOME` adds the real supertonic → whisper round trip).
 
+Only `voice install` goes online. An installed engine runs offline (`HF_HUB_OFFLINE=1`; measured 2026-12-07,
+mlx-whisper otherwise asked huggingface.co for its files on every transcription, and with its model folder emptied
+started fetching the 1.6 GB again in the middle of a listening): a model gone from the disk fails in about a second,
+the reader falls back to `say`, and the listener says "받아쓰기 모델이 이 맥에 없어요 … 인스톨 위스퍼를 다시 실행해 주세요".
+Off is off at once: `voice off` stops the line being read; `voice hotkey off` also ends a listening or a conversation
+the shortcut started (cancelled, nothing sent, the microphone closed); `voice remove NAME` deletes everything the
+engine wrote (its Hugging Face files stay in its folder) and, for the listening engine in use, turns this home's
+shortcut off so its keys go back to other apps. Unused costs nothing: the installer sets up no engine, no shortcut and
+no microphone; the shortcut, once on, waits with about 17 MB and no CPU (measured: 0.34 s of CPU in three days).
+
 A short prompt that only asks to move, typed or dictated (Claude Code's `/voice`, the Mac's dictation), moves the
 screen and the keyboard in cmux instead of reaching the model: "루미 위젯으로 옮겨 줘" (a workspace by its sidebar
 name), "3번으로 가" (its place from the top), "AEO 프롬프트 최적화로 옮겨" (a pane by its tab title), "옆 칸으로",
