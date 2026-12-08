@@ -375,23 +375,41 @@ out = go_listen('테스트 돌려 줘')
 check('③ anything else is typed into the Claude Code pane the keyboard is in, then Enter; said "보냈어요"',
       out['did'] == 'sent' and typed == [('A1', [('text', '테스트 돌려 줘'), ('key', 'enter')])] and said == ['보냈어요.'],
       (out, typed, said))
+for leader in ('codex', 'zsh'):
+    rows = '11 22 /usr/bin/login\n22 22 /local/bin/' + leader + '\n33 22 /other/bin/codex'
+    foreground = listen.foreground_process('ttys028', lambda argv, env: (0, rows), {})
+    check('③ foreground process on the pane tty: ' + leader, foreground == (leader, '22'), foreground)
 out = go_listen('README 고쳐 줘', active='B1')
 check('③ …and into a Codex pane the same way', out['did'] == 'sent' and typed and typed[0][0] == 'B1', (out, typed))
 out = go_listen('ls -la 해 줘', active='C1')
-check('③ control: a shell pane is not typed into; the words go to the clipboard and that is said',
-      out['did'] == 'kept' and not typed and copied == ['ls -la 해 줘'] and '클립보드' in ' '.join(said), (out, typed))
+check('③ from a shell: dictation reaches the remembered Codex pane',
+      out['did'] == 'sent' and typed[0][0] == 'B1' and not copied, (out, typed))
+def change_focus(path):
+    world('B1')
+    return '처음 선택한 세션으로'
+
+
+out = go_listen('처음 선택한 세션으로', active='A1', transcriber=change_focus)
+check('③ changing focus during transcription leaves the utterance with its original Claude pane',
+      out['did'] == 'sent' and typed[0][0] == 'A1', out)
+world('B1')
+listen.selected_session(store, ENV)
+out = go_listen('닫힌 세션', active='C1', B1=SHELL)
+check('③ a remembered pane that returned to its shell receives nothing',
+      out['did'] == 'kept' and not typed and copied == ['닫힌 세션'], out)
 
 
 def refuse(target, steps):
-    raise RuntimeError('typing failed (cmux exit 1: Error: the agent prompt holds a draft)')
+    raise RuntimeError('typing failed (cmux exit 1: Error: the agent prompt holds text someone is typing, so nothing was sent.)')
 
 
 out = go_listen('테스트 돌려 줘', typer=refuse)
-check("③ control: a pane holding the user's draft refuses the keys; the words go to the clipboard",
-      out['did'] == 'kept' and copied == ['테스트 돌려 줘'] and '쓰던 글' in ' '.join(said), (out, said))
+check("③ control: a draft stays untouched; the message goes to the selected agent inbox",
+      out['did'] == 'queued' and not copied and
+      ['agent', 'message', 'A1', '--from', 'Orbit', '--', '테스트 돌려 줘'] in cmux_calls(), (out, said))
 world('A1')
 del said[:], typed[:], copied[:]
-out = listen.act(store, '테스트 돌려 줘', dict(os.environ), speak=said.append, typer=refuse, copy=copied.append)
+out = listen.act(store, '테스트 돌려 줘', dict(ENV, CMUX_BUNDLED_CLI_PATH='/missing-cmux'), speak=said.append, typer=refuse, copy=copied.append)
 check('③ control: outside cmux nothing is typed; the words go to the clipboard', out['did'] == 'kept' and copied,
       out)
 
@@ -446,6 +464,19 @@ hotkey.status_file(home).unlink()
 
 
 
+for duration in (0.1, 1.5):
+    events.clear()
+    live.clear()
+    trigger = fake_trigger('walkie')
+    at(0)
+    trigger.pressed()
+    at(duration)
+    check('walkie: release ends recording even after %.1f seconds' % duration,
+          trigger.released() == 'stopped' and events[-1][-1] == 'let go', events)
+check('spoken walkie and continuous modes',
+      voice.listen_control('올빗, 워키토키 모드로 바꿔 줘.') == 'walkie'
+      and voice.listen_control('올빗 연속 모드로') == 'continuous')
+
 # ⑧ continuous ------------------------------------------------------------------------------------------------------
 def heard_in_turns(*texts):
     left = list(texts)
@@ -461,15 +492,55 @@ def press_after(seconds):
     return stopped
 
 
-def conv(texts, sound, stopped=None, speaking=lambda: False):
+def conv(texts, sound, stopped=None, speaking=lambda: False, mode='continuous'):
     world('A1')
     del said[:], typed[:], copied[:]
     return listen.converse(store, ENV, iter(sound), stopped or (lambda: False), heard_in_turns(*texts), said.append,
                            typer=lambda target, steps: typed.append((target['target'], steps)),
-                           copy=copied.append, play=lambda name: None, speaking=speaking)
+                           copy=copied.append, play=lambda name: None, speaking=speaking, mode=mode)
 
 
-talk = tone(VOICE, 1.0) + tone(ROOM, 1.6)
+talk = tone(VOICE, 1.0) + tone(ROOM, 2.0)
+out = conv(['한 문장'], tone(VOICE, .8) + tone(ROOM, 1.4) + talk)
+check('continuous: a mid-sentence breath stays in one message without a spoken receipt',
+      len(typed) == 1 and '보냈어요.' not in said and 'stt_ms' in out['turns'][0], out)
+out = conv(['마지막 문장'], talk, press_after(1.45))
+check('continuous: stop submits the final words before the silence threshold', len(typed) == 1, out)
+store.preference('voice.explicit_send', 'on')
+out = conv(['처음에는', '이렇게 생각했는데', '조금 더 볼게요. 올빗, 전송.'],
+           talk + tone(ROOM, 14) + talk + tone(ROOM, 9) + talk)
+check('explicit send: long thinking pauses yield a single message on the spoken command',
+      [t[1][0][1] for t in typed] == ['처음에는 이렇게 생각했는데 조금 더 볼게요.'], out)
+out = conv(['보내지 마세요', '그만 들어'], talk * 2)
+check('explicit send: stopping with a draft does not submit it', not typed and copied == ['보내지 마세요'], out)
+store.preference('voice.explicit_send', 'off')
+def switch_sessions():
+    yield from talk
+    world('B1')
+    yield from talk
+    world('C1')
+    yield from talk
+
+
+for mode, targets in [('continuous', ['A1', 'B1', 'B1']), ('pinned', ['A1', 'A1', 'A1'])]:
+    out = conv(['첫 문장', '두 번째 문장', '세 번째 문장'], switch_sessions(), mode=mode)
+    check('⑧ ' + mode + ': Claude → Codex → shell between utterances',
+          [turn.get('pane') for turn in out['turns']] == targets and not copied, out)
+
+def spoken_switches():
+    yield from talk
+    world('B1')
+    yield from talk * 3
+
+
+out = conv(['올빗, 이 세션에 고정해 줘.', '첫 문장', '올빗 선택한 세션 따라가', '다음 문장'], spoken_switches())
+check('⑧ spoken pin and follow take effect in order without another shortcut press',
+      [(t['did'], t.get('pane')) for t in out['turns']] ==
+      [('switch', None), ('sent', 'A1'), ('switch', None), ('sent', 'B1')], out)
+out = conv(['올빗 워키토키 모드로', '보내면 안 됨'], talk * 2, mode='pinned')
+check('⑧ switching to walkie by voice ends a pinned conversation and saves the new shortcut mode',
+      listen.how_now(store) == 'walkie' and not typed and len(out['turns']) == 1, out)
+
 out = conv(['테스트 돌려 줘', '린트도 돌려 줘'], talk + talk + tone(ROOM, 1), press_after(5.8))
 check('⑧ continuous: each stretch of words is written down and sent, turn after turn, until the second press',
       out['ended'] == 'stopped' and [t[1][0][1] for t in typed] == ['테스트 돌려 줘', '린트도 돌려 줘'], (out, typed))

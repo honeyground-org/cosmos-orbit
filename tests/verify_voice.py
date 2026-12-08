@@ -494,6 +494,9 @@ finally:
 
 # ⑩ the voice
 LISTED = [('Eddy (영어(미국))', 'en_US'), ('Eddy (한국어(한국))', 'ko_KR'), ('Samantha', 'en_US'), ('Yuna', 'ko_KR')]
+entry = voice.LISTED.match('Yuna (Korean (South Korea)) ko_KR    # 안녕하세요.')
+check('⑩ Korean voice with a single space before the locale',
+      entry and entry.groups() == ('Yuna (Korean (South Korea))', 'ko_KR'))
 check('⑩ Korean: Yuna first', voice.pick('/usr/bin/say', True, listed=LISTED) == 'Yuna')
 check('⑩ Korean without Yuna: a ko_KR voice by its full name, never the bare English "Eddy"',
       voice.pick('/usr/bin/say', True, listed=LISTED[:3]) == 'Eddy (한국어(한국))')

@@ -111,9 +111,9 @@ class Trigger:
     def released(self):
         now = self._clock()
         held_from, self.down, self.held_from = self.held_from, False, None
-        if held_from is None or self.how not in ('auto', 'hold') or not (self.pid and self._recording(self.pid)):
+        if held_from is None or self.how not in ('auto', 'hold', 'walkie') or not (self.pid and self._recording(self.pid)):
             return None
-        if now - held_from < HOLD_TAP:
+        if self.how != 'walkie' and now - held_from < HOLD_TAP:
             self.tapped = held_from if self.how == 'auto' else None
             self._stop(self.pid, 'tap')
             return 'tap'
@@ -273,6 +273,9 @@ def run(home, key, program, env=None, log=None):
         return 0
     _note(home, key=spec, registered=True)
     print('%s listening for %s' % (time.strftime('%H:%M:%S'), spec), flush=True)
+    from .listen import watch_selection
+    import threading
+    threading.Thread(target=watch_selection, args=(home, dict(os.environ, **(env or {}))), daemon=True).start()
     message(app, b'run', restype=None)
     return 0
 

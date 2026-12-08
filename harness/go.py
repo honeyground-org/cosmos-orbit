@@ -181,6 +181,7 @@ def layout(environ=None, run=None):
         ordered = sorted(window.get('workspaces') or [], key=lambda w: w.get('index') or 0)
         for number, workspace in enumerate(ordered, 1):
             terminals = [{'id': surface['id'], 'title': title_of(surface.get('title')), 'pane': pane.get('id'),
+                          'tty': surface.get('tty'),
                           'focused': bool(pane.get('focused') and surface.get('selected_in_pane', True))}
                          for pane in workspace.get('panes') or [] for surface in pane.get('surfaces') or []
                          if surface.get('type') == 'terminal' and surface.get('id')]

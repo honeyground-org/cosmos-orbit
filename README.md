@@ -1242,9 +1242,10 @@ on this Mac with the STT engine you installed (`cosmos-orbit voice install whisp
 
 - a move ("루미 위젯으로", "옆 칸으로", "3번으로") moves there, as when typed;
 - Orbit's own switches ("올빗 음성 꺼", "보이스 탭으로", "코덱스 멈춰", "올빗 듣기 홀드로") are done;
-- anything else is typed into the pane the keyboard is in and sent, when that pane runs Claude Code or Codex. A shell
-  pane is not typed into (it would run the words), and a pane holding your draft refuses the keys: the words are then
-  left on the clipboard and Orbit says so.
+- other dictation goes to the last selected Claude Code or Codex session. The shortcut service remembers cmux focus
+  changes and keeps that session selected when you visit a shell. Each utterance keeps its target while Whisper runs.
+  If cmux reports an existing draft or dialog, Orbit sends the words to that session’s cmux agent inbox. If the
+  target is gone or delivery fails, Orbit keeps the words on the clipboard and tells you.
 
 What was done is said in a few words, unless Orbit's voice is off. A short sound marks the microphone opening and
 closing. Nothing heard is not written down at all (Whisper writes "시청해 주셔서 감사합니다" for a quiet room).
@@ -1254,9 +1255,15 @@ cosmos-orbit voice hotkey on                 # a login item: option+space anywhe
 cosmos-orbit voice listen auto               # built in: the press chooses (below)
 cosmos-orbit voice listen hold               # hold: heard while the keys are held (a short tap listens on as listen)
 cosmos-orbit voice listen listen             # listen: one press, heard until the words end; press again to stop
-cosmos-orbit voice listen continuous         # continuous: one press starts the conversation, the next ends it
+cosmos-orbit voice listen continuous         # follow the selected agent between utterances; press again to end
+cosmos-orbit voice listen walkie             # strict push-to-talk: every release ends recording
+cosmos-orbit voice listen pinned             # keep the starting agent for the whole conversation; press again to end
 cosmos-orbit voice hotkey status | off
 ```
+
+In continuous or pinned mode, press and release once to start. Say “이 세션에 고정해 줘” to pin the
+selected session, “선택한 세션 따라가” to follow focus again, or “그만 들어” to stop. Mode changes take effect
+during the conversation and persist for the next shortcut press. Say “올빗 말로 전송” to collect phrases in each session until “올빗 전송” (or “전송” on its own). “올빗 취소” clears that session’s draft. Stopping keeps unsent text on the clipboard. “올빗 자동 전송” restores sending after pauses. Say “워키토키 모드로” for push-to-talk or “연속 모드로” for continuous listening.
 
 Two keys, option+space (ctrl+space is macOS's input source switch, cmd+space is Spotlight). Built in, the press
 chooses how to listen, so nothing has to be set first:

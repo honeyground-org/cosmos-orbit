@@ -405,7 +405,7 @@ def stop(home, session=None):
     return stopped
 
 
-LISTED = re.compile(r'^(?P<name>.+?)\s{2,}(?P<locale>[a-z]{2,3}_[A-Za-z0-9]+)\s')
+LISTED = re.compile(r'^(?P<name>.+?)\s+(?P<locale>[a-z]{2,3}_[A-Za-z0-9]+)\s')
 
 
 def voices(path):
@@ -828,16 +828,18 @@ def on_claude_prompt(store, payload, want, speak=None):
 
 LISTEN_CONTROL = re.compile(
     r'^\s*(?:음+[,.]?\s*)?(?:(?:올빗|orbit)\s*(?:의\s*)?)?(?:듣기|받아쓰기|listen(?:ing)?)\s*[,.]?\s*'
-    r'(?:(?:모드|방식|mode)\s*)?(?:를|을|은|는)?\s*(?P<how>홀드|hold|리슨|listen|탭|tap|지속\s*대화|대화|지속|연속|continuous|자동|auto)\s*'
+    r'(?:(?:모드|방식|mode)\s*)?(?:를|을|은|는)?\s*(?P<how>홀드|hold|리슨|listen|탭|tap|지속\s*대화|대화|지속|연속|continuous|고정|pinned|워키토키|walkie|자동|auto)\s*'
     r'(?:(?:모드|방식|mode)\s*)?(?:으로|로)?\s*'
     r'(?:(?:바꿔|바꾸어|바꿔서|변경해|전환해|설정해|해|돌려)\s*)?(?:줘요|줘|주세요|줄래|요)?\s*[.!?。]*\s*$', re.I)
-LISTEN_HOWS = {'홀드': 'hold', 'hold': 'hold', '리슨': 'listen', 'listen': 'listen', '탭': 'listen', 'tap': 'listen',
+LISTEN_HOWS = {'워키토키': 'walkie', 'walkie': 'walkie', '홀드': 'hold', 'hold': 'hold', '리슨': 'listen', 'listen': 'listen', '탭': 'listen', 'tap': 'listen',
                '대화': 'continuous', '지속': 'continuous', '연속': 'continuous', 'continuous': 'continuous',
-               '자동': 'auto', 'auto': 'auto'}
+               '고정': 'pinned', 'pinned': 'pinned', '자동': 'auto', 'auto': 'auto'}
 SAID_ON_LISTEN = {'auto': '올빗 듣기를 자동으로 바꿨어요. 짧게 누르면 한 번 듣고, 누르고 있으면 누르는 동안 듣고, '
                           '두 번 누르면 대화 모드예요.',
+                  'walkie': '워키토키 모드예요. 단축키를 누른 동안 듣고 떼면 보내요.',
                   'hold': '올빗 듣기를 홀드로 바꿨어요. 단축키를 누르고 있는 동안만 들어요.',
                   'listen': '올빗 듣기를 리슨으로 바꿨어요. 한 번 누르면 말이 끝날 때까지 듣고 알아서 멈춰요.',
+                  'pinned': '단축키를 누르면 선택한 세션에 대화를 고정해요.',
                   'continuous': '올빗 듣기를 대화 모드로 바꿨어요. 한 번 누르면 끌 때까지 계속 들어요.'}
 CONVERSE = re.compile(
     r'^\s*(?:음+[,.]?\s*)?(?:(?:올빗|orbit)\s*(?:의\s*)?)?(?:(?P<what>(?:지속\s*)?대화\s*모드|듣기|conversation(?:\s*mode)?|'
@@ -896,15 +898,24 @@ def listen_control(text):
     """'auto', 'hold', 'listen' or 'continuous' for a prompt that only asks how Orbit's own listening works ("올빗 듣기 홀드로", "듣기 방식
     리슨으로 바꿔 줘", "listen hold"), else None: "듣기 평가 문제 만들어 줘" goes on to the model. Claude Code's own
     /voice hold/tap is claude_control ("보이스 홀드로")."""
-    match = LISTEN_CONTROL.match(str(text or ''))
+    words = re.sub(r'^(?:올빗|오르빗|orbit)[,，]?\s*', '', str(text or '').strip(), flags=re.I)
+    words = words.rstrip('.!?。 ').strip()
+    for how, phrase in (
+        ('walkie', r'(?:워키\s*토키|무전기)\s*모드(?:로(?:\s*바꿔)?|\s*켜)?'),
+        ('continuous', r'(?:선택한|선택된)\s*세션(?:을)?\s*따라가|(?:세션\s*)?고정\s*해제(?:해)?|연속\s*(?:대화(?:\s*모드)?|모드)(?:로(?:\s*바꿔)?|를?\s*켜)?'),
+        ('pinned', r'(?:(?:이|지금|현재|선택한)\s*)?세션(?:에|으로|을)?\s*고정(?:해)?|고정\s*대화(?:\s*모드)?(?:로|를?\s*켜)'),
+    ):
+        if re.fullmatch('(?:' + phrase + r')(?:\s*줘요?|요)?', words):
+            return how
+    match = LISTEN_CONTROL.match(words)
     return LISTEN_HOWS[match.group('how').lower()] if match else None
 
 
 def set_listen(store, how):
     """How the shortcut listens, for every session from its next press (listen.py reads it at each press)."""
     from .continuity import settings_path, update_settings
-    if how not in ('auto', 'hold', 'listen', 'continuous'):
-        raise ValueError('How to listen is auto, hold, listen or continuous')
+    if how not in ('auto', 'hold', 'listen', 'continuous', 'pinned', 'walkie'):
+        raise ValueError('How to listen is auto, hold, listen, continuous, pinned or walkie')
     before = []
 
     def apply(section):

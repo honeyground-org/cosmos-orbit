@@ -38,7 +38,9 @@ stays in its folder (HF_HOME for supertonic too, whose Hugging Face logs went to
 nothing behind; removing the listening engine in use also turns this home's shortcut off (hotkey.py), giving the keys
 back to other apps.
 """
+import contextlib
 import json
+from select import select as wait_readable
 import os
 from pathlib import Path
 import platform
@@ -259,6 +261,54 @@ def heard_of(data):
     if text and chances and max(chances) < WORD_FLOOR:
         return '', text
     return text, None
+
+
+@contextlib.contextmanager
+def conversation_transcriber(engine, korean, fallback):
+    """Keep the bundled MLX engine warm; respect custom engine commands and environments."""
+    spec = ENGINES['whisper']
+    argv = (engine or {}).get('argv', [])
+    if not argv or engine.get('name') != 'whisper':
+        yield fallback
+        return
+    bin_dir = Path(argv[0]).parent
+    expected = fill(spec['transcribe'], {'bin': bin_dir, 'model': spec['model']})
+    if argv != expected:
+        yield fallback
+        return
+    try:
+        worker = subprocess.Popen([str(bin_dir / 'python'), '-u', str(Path(__file__).with_name('whisper_stream.py')),
+                                   spec['model'], 'ko' if korean else 'en'], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                  env=dict(os.environ, **engine['env']))
+    except OSError:
+        yield fallback
+        return
+
+    def recognize(path):
+        if worker.poll() is None:
+            try:
+                worker.stdin.write(json.dumps(str(path)) + '\n')
+                worker.stdin.flush()
+                if wait_readable([worker.stdout], [], [], 120)[0]:
+                    result = json.loads(worker.stdout.readline())
+                    return heard_of(result)[0]
+            except (OSError, ValueError):
+                pass
+            worker.kill()
+            worker.wait()
+        return fallback(path)
+
+    try:
+        yield recognize
+    finally:
+        worker.stdin.close()
+        try:
+            worker.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            worker.kill()
+            worker.wait()
+        worker.stdout.close()
 
 
 def transcribe(run, audio, korean=True, where=None, timeout=120, details=None):

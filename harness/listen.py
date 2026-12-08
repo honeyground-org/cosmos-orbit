@@ -26,6 +26,7 @@ What was heard, in this order (as the prompt hook would take it, cli._voice_prom
 What was done is said in a few words through Orbit's voice, unless that is turned off.
 """
 import array
+import json
 import math
 import os
 from pathlib import Path
@@ -39,7 +40,7 @@ import wave
 
 RATE = 16000
 STEP = 0.05                     # seconds of sound per level reading
-HOWS = ('hold', 'listen', 'continuous')
+HOWS = ('hold', 'listen', 'continuous', 'pinned', 'walkie')
 SHORTCUT_HOWS = ('auto',) + HOWS        # auto: the press chooses (hotkey.Trigger); typed or called, it is listen
 BUILT_IN_HOW = 'auto'
 START_WAIT = 8.0                # listen: no words within this long ends it
@@ -59,7 +60,7 @@ HANGUL = re.compile(r'[가-힣]')
 def how_value(value):
     value = str(value or '').strip().lower()
     return {'tap': 'listen', '리슨': 'listen', '홀드': 'hold', '대화': 'continuous', '지속': 'continuous',
-            'conversation': 'continuous', '자동': 'auto'}.get(value, value) if value else None
+            '워키토키': 'walkie', '고정': 'pinned', 'conversation': 'continuous', '자동': 'auto'}.get(value, value) if value else None
 
 
 def level(chunk):
@@ -78,7 +79,8 @@ class Ear:
     readings averaged) and every reading is judged again against it, so words from the very first moment (the room
     not yet heard) count once a pause shows the room."""
 
-    def __init__(self, how):
+    def __init__(self, how, quiet_end=QUIET_END):
+        self.quiet_end = quiet_end
         self.how = how
         self.seconds = 0.0
         self.levels = []
@@ -110,7 +112,7 @@ class Ear:
         if self.seconds >= MAX_SECONDS:
             return 'limit'
         if self.how == 'listen':
-            if self.heard and self.quiet >= QUIET_END:
+            if self.heard and self.quiet >= self.quiet_end:
                 return 'quiet'
             if not self.heard and self.seconds >= START_WAIT:
                 return 'nothing'
@@ -139,6 +141,8 @@ def record(how, source, stopped=lambda: False, ear=None, started=None):
         if not why and event:
             if said == 'cancel':
                 why = 'cancelled'
+            elif ear.how == 'walkie':
+                why = 'let go'
             elif said == 'tap' or (ear.how == 'hold' and said != 'let go' and ear.seconds < HOLD_TAP):
                 ear.how = 'listen'                       # a tap: listened to until the words end
             elif ear.how == 'hold':
@@ -286,6 +290,19 @@ def start_detached(home, how='continuous', environ=None):
                                 env=env).pid
 
 
+def foreground_process(tty, run, env):
+    """The foreground process group leader on the cmux terminal (macOS ps)."""
+    if not tty or not re.fullmatch(r'(?:/dev/)?tty[\w.-]+', tty):
+        return None, None
+    code, output = run(['/bin/ps', '-t', os.path.basename(tty), '-o', 'pid=,tpgid=,comm='], env)
+    if code == 0:
+        for row in output.splitlines():
+            fields = row.split(None, 2)
+            if len(fields) == 3 and fields[0] == fields[1]:
+                return os.path.basename(fields[2]).lstrip('-'), fields[0]
+    return None, None
+
+
 def agent_of(store, surface, screen):
     """'claude', 'codex' or 'agent' when the pane runs one (Orbit's own record of the pane, else its screen), else None."""
     if store is not None and surface:
@@ -323,10 +340,82 @@ def _speaker(store, environ):
     return speak
 
 
-def act(store, text, environ=None, run=None, speak=None, typer=None, copy=None, spawn=None):
+LAST_SESSION = 'voice.last_selected_session'
+
+
+def session_at(store, view, surface, env, run):
+    from . import go
+    _, terminal = go.place(view, surface)
+    if not terminal:
+        return None
+    execute = run or go._run
+    tty = terminal.get('tty')
+    foreground, pid = foreground_process(tty, execute, env)
+    if foreground in ('codex', 'claude'):
+        kind = foreground
+    elif foreground in (None, 'node', 'bun'):
+        code, screen = execute([view['cli'], 'read-screen', '--surface', surface, '--lines', '40'], env)
+        kind = agent_of(store, surface, screen if code == 0 else '')
+    else:
+        kind = None
+    if kind:
+        return {'surface': surface, 'kind': kind, 'tty': tty, 'pid': pid}
+
+
+def selected_session(store, env, run=None, view=None):
+    from . import go
+    view = view or go.layout(env, run)
+    surface = ((view or {}).get('active') or {}).get('surface')
+    current = session_at(store, view, surface, env, run)
+    if current:
+        store.preference(LAST_SESSION, json.dumps(current))
+        return current
+    saved = store.preference(LAST_SESSION)
+    return json.loads(saved) if saved else {}
+
+
+def watch_selection(home, environ):
+    """Remember manual pane/workspace changes even when nobody is dictating."""
+    from . import go
+    from .store import Store
+    store = Store(home)
+    while True:
+        env = dict(environ)
+        try:
+            go.lend_access(home, env)
+            cli = go.cli(env)
+            if cli:
+                args = [cli, 'events', '--no-heartbeat']
+                for name in ('surface.focused', 'surface.selected', 'pane.focused', 'workspace.selected', 'window.keyed'):
+                    args.extend(['--name', name])
+                with subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      text=True) as events:
+                    for line in events.stdout:
+                        event = json.loads(line)
+                        if event.get('type') not in ('ack', 'event'):
+                            continue
+                        view = go.layout(env)
+                        if not view:
+                            continue
+                        surface = event.get('surface_id')
+                        if not surface and event.get('name') == 'workspace.selected':
+                            workspace = next((w for w in view['workspaces'] if w['id'] == event.get('workspace_id')), {})
+                            surface = next((t['id'] for t in workspace.get('terminals', []) if t['focused']), None)
+                        if surface:
+                            session = session_at(store, view, surface, env, None)
+                            if session:
+                                store.preference(LAST_SESSION, json.dumps(session))
+                        else:
+                            selected_session(store, env, view=view)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print('voice selection: %s' % error, file=sys.stderr, flush=True)
+        time.sleep(5)
+
+
+def act(store, text, environ=None, run=None, speak=None, typer=None, copy=None, spawn=None, selected=None):
     """What was heard, done (see the module's text): {'did': 'switch'|'codex'|'move'|'sent'|'kept'|'nothing',
     'said': the words said aloud, 'reason': what Orbit did, 'pane'?}."""
-    from . import codex_voice, go, typist, voice
+    from . import codex_voice, go, voice
     env = dict(os.environ if environ is None else environ)
     speak = speak or _speaker(store, env)
     text = ' '.join(str(text or '').split())
@@ -353,27 +442,50 @@ def act(store, text, environ=None, run=None, speak=None, typer=None, copy=None, 
     done = go.on_prompt(store, payload, None, environ=env, run=run, speak=tell)
     if done:
         return {'did': 'move', 'said': ' '.join(said), 'reason': done.get('reason')}
-    if not view or not active:
-        return _kept(text, '터미널 칸을 찾지 못해서 보내지 않았어요.', 'no cmux pane', speak, copy, run)
+    return deliver(store, text, env, view, selected, run, speak, typer, copy)
 
-    def reader(surface):
-        if run is not None:
-            code, out = run([view['cli'], 'read-screen', '--surface', surface, '--lines', '40'], env)
-            return out if code == 0 else ''
-        return typist.read_pane({'cli': view['cli'], 'kind': 'cmux', 'target': surface}, surface)
-    kind = agent_of(store, active, reader(active))
+
+def deliver(store, text, env, view, selected, run, speak, typer, copy):
+    from . import go, typist
+    selected = selected_session(store, env, run, view) if selected is None else selected
+    active = selected.get('surface')
+    # A known foreground process in the same tty still owns the conversation even
+    # when the TUI hides the prompt, cursor, or banner while it works.
     workspace, terminal = go.place(view, active)
-    name = go.label(workspace, terminal) if terminal else active
-    if not kind:
-        return _kept(text, '여기는 클로드나 코덱스 칸이 아니라서 보내지 않았어요.', '%s runs neither Claude Code nor '
-                     'Codex' % name, speak, copy, run, active)
+    if selected.get('pid') and terminal and terminal.get('tty') == selected.get('tty'):
+        command, pid = foreground_process(terminal['tty'], run or go._run, env)
+        session = selected if pid == selected['pid'] and command in ('codex', 'claude', 'node', 'bun') else None
+    else:
+        session = session_at(store, view, active, env, run)
+    if not session or session != selected:
+        return _kept(text, '전달할 작업 세션을 찾지 못했어요.', 'selected session unavailable', speak, copy, run)
+    name = go.label(workspace, terminal)
+    kind = session['kind']
     target = {'cli': view['cli'], 'kind': 'cmux', 'target': active}
-    steps = [('text', text), ('key', 'enter')]
     try:
-        (typer or typist.run)(target, steps)
-    except RuntimeError as error:
-        return _kept(text, '입력칸에 쓰던 글이 있어서 보내지 않았어요.' if 'draft' in str(error).lower() else
-                     '보내지 못했어요.', '%s refused the keys: %s' % (name, error), speak, copy, run, active)
+        if typer:
+            typer(target, [('text', text), ('key', 'enter')])
+        else:
+            # One cmux request: a refusal leaves the prompt untouched.
+            paste = [view['cli'], 'paste', '--surface', active, '--submit', '--', text]
+            result = subprocess.run(paste, env=env, capture_output=True, text=True, timeout=15)
+            if result.returncode:
+                detail = (result.stderr or result.stdout).strip()
+                if 'unknown command' in detail.lower():
+                    typist.run(target, [('text', text), ('key', 'enter')])
+                else:
+                    raise RuntimeError(detail)
+    except (RuntimeError, subprocess.SubprocessError, OSError) as error:
+        detail = str(error).lower()
+        if any(word in detail for word in ('draft', 'holds text', 'dialog', 'permission prompt', 'no prompt', 'not focused', 'no cursor')):
+            argv = [view['cli'], 'agent', 'message', active, '--from', 'Orbit', '--', text]
+            code, _ = (run or go._run)(argv, env)
+            if code == 0:
+                line = '작업 세션의 메시지함에 보냈어요.'
+                speak(line)
+                return {'did': 'queued', 'said': line, 'pane': active, 'kind': kind,
+                        'reason': 'cmux accepted the message for ' + name}
+        return _kept(text, '보내지 못했어요.', '%s refused the message: %s' % (name, error), speak, copy, run, active)
     line = '보냈어요.'
     speak(line)
     return {'did': 'sent', 'said': line, 'pane': active, 'kind': kind,
@@ -406,8 +518,9 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
     if how == 'auto':
         how = 'listen'                                  # called, not pressed: nothing to time a tap by
     if how not in HOWS:
-        raise ValueError('How to listen is hold, listen or continuous')
+        raise ValueError('How to listen is hold, listen, continuous, pinned or walkie')
     speak = speak or _speaker(store, env)
+    engine = None
     if transcriber is None:
         engine = voice_engines.runner(store, 'stt')
         if not engine:
@@ -446,15 +559,17 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
             return {'did': 'no recorder', 'said': line, 'reason': 'ffmpeg is needed to record (brew install ffmpeg)'}
         source = microphone(ffmpeg)
     marker.write_text(how)
-    if how == 'continuous':
+    if how in ('continuous', 'pinned'):
         try:
-            return converse(store, env, source, stopped, transcriber, speak, typer, copy, play, spawn, run)
+            with voice_engines.conversation_transcriber(engine, korean, transcriber) as recognize:
+                return converse(store, env, source, stopped, recognize, speak, typer, copy, play, spawn, run, mode=how)
         finally:
             for path in (marker, stop):
                 try:
                     path.unlink()
                 except OSError:
                     pass
+    selected = selected_session(store, env, run)
     try:
         pcm, why, ear = record(how, source, stopped, started=lambda: cue('start', play))
     except RuntimeError as error:
@@ -494,34 +609,54 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
         result['dropped'] = heard                       # what Whisper writes for a short noise, not words
         heard = ''
     result['heard'] = heard
-    return dict(result, **act(store, heard, env, run, speak, typer, copy, spawn))
+    return dict(result, **act(store, heard, env, run, speak, typer, copy, spawn, selected))
 
 
 TAIL = 0.4                      # continuous: after Orbit stops speaking, this long is still not listened to
 
 
 def converse(store, environ, source, stopped, transcriber, speak, typer=None, copy=None, play=None, spawn=None,
-             run=None, speaking=None):
+             run=None, speaking=None, mode='continuous'):
     """Continuous: one microphone open until stopped (a second press, `listen --stop`, "그만 들어", Enter or Ctrl-C in
     a terminal). Each stretch of words, ended by QUIET_END of quiet, is written down and done like one turn, on a
     worker so the microphone is read on meanwhile. While Orbit speaks (its speakers' pid files, voice.speaking) and
     TAIL after, what is heard is dropped: its own words and answers read aloud are not taken as yours."""
     import queue
     import threading
-    from . import voice, voice_engines
+    from . import go, voice, voice_engines
     from .store import Store
     home = Path(store.home)
     speaking = speaking or (lambda: voice.speaking(home))
+    pinned = None
+    if mode == 'pinned':
+        view = go.layout(environ, run)
+        pinned = selected_session(store, environ, run, view)
+        if not pinned or session_at(store, view, pinned['surface'], environ, run) != pinned:
+            line = '먼저 코덱스나 클로드 세션을 선택해 주세요.'
+            speak(line)
+            return {'how': mode, 'did': 'no session', 'said': line, 'turns': []}
     jobs, done = queue.Queue(), []
     ended, broken = threading.Event(), threading.Event()
 
+    def feedback(line):
+        if line not in ('보냈어요.', '작업 세션의 메시지함에 보냈어요.'):
+            speak(line)
+
+    def enqueue():
+        jobs.put((bytes(pcm), selected, time.monotonic()))
+
+    pending = {}
+
     def worker():
+        nonlocal pinned, mode
         own = Store(home)                               # the store's connection stays in its own thread
         try:
             while True:
-                pcm = jobs.get()
-                if pcm is None:
+                job = jobs.get()
+                if job is None:
                     return
+                pcm, selected, queued_at = job
+                started = time.monotonic()
                 try:
                     heard = ' '.join(str(transcriber(write_wav(_slot(home) / 'heard.wav', pcm)) or '').split())
                 except voice_engines.ModelMissing as error:  # every turn would fail the same way: said once, ended
@@ -535,26 +670,85 @@ def converse(store, environ, source, stopped, transcriber, speak, typer=None, co
                     continue
                 finally:
                     shutil.rmtree(str(_slot(home)), ignore_errors=True)
+                recognized_at = time.monotonic()
                 if not heard or QUIET_WORDS.match(heard):
                     done.append({'did': 'dropped', 'heard': heard})
+                    continue
+                command = re.sub(r'[\s,.!?。]+', '', heard)
+                if command in ('올빗말로전송', '올빗자동전송'):
+                    own.preference('voice.explicit_send', 'on' if command == '올빗말로전송' else 'off')
+                    speak('전송이라고 말하면 보낼게요.' if command == '올빗말로전송' else '자동 전송으로 바꿨어요.')
                     continue
                 if voice.converse_control(heard) == 'stop':
                     ended.set()
                     done.append({'did': 'stop', 'heard': heard})
                     return
-                done.append(dict(act(own, heard, environ, run, speak, typer, copy, spawn), heard=heard))
+                requested = voice.listen_control(heard)
+                if requested:
+                    if requested == 'pinned':
+                        view = go.layout(environ, run)
+                        if not selected or session_at(own, view, selected['surface'], environ, run) != selected:
+                            speak('고정할 세션을 찾지 못했어요.')
+                            done.append({'did': 'no session', 'heard': heard})
+                            continue
+                    voice.set_listen(own, requested)
+                    mode = requested
+                    pinned = selected if requested == 'pinned' else None
+                    done.append({'did': 'switch', 'listen': requested, 'heard': heard})
+                    if requested == 'pinned':
+                        speak('선택한 세션에 고정했어요.')
+                    elif requested == 'continuous':
+                        speak('이제 선택한 세션을 따라갈게요.')
+                    else:
+                        speak(voice.SAID_ON_LISTEN[requested])
+                        ended.set()
+                        return
+                    continue
+                destination = pinned or selected or {}
+                key = (destination.get('surface'), destination.get('pid'), destination.get('kind'))
+                if own.preference('voice.explicit_send') == 'on' or key in pending:
+                    if command in ('올빗취소', '올빗전송취소'):
+                        pending.pop(key, None)
+                        speak('받아쓰기를 취소했어요.')
+                        continue
+                    send = re.search(r'(?:^|[\s,.!?。])(?:올빗|올빛|올비트|오르빗)[\s,.]*(?:전송|보내\s*줘)[.!?。\s]*$', heard)
+                    standalone = command in ('전송', '보내줘')
+                    if send:
+                        part = heard[:send.start()].strip()
+                    else:
+                        part = '' if standalone else heard
+                    if part:
+                        pending.setdefault(key, []).append(part)
+                    if not (send or standalone):
+                        continue
+                    heard = ' '.join(pending.pop(key, []))
+                    if not heard:
+                        speak('이 세션에 보낼 내용이 없어요.')
+                        continue
+                    outcome = deliver(own, heard, environ, go.layout(environ, run), destination, run, feedback, typer, copy)
+                elif pinned:
+                    outcome = deliver(own, heard, environ, go.layout(environ, run), pinned, run, feedback, typer, copy)
+                else:
+                    outcome = act(own, heard, environ, run, feedback, typer, copy, spawn, selected)
+                done.append(dict(outcome, heard=heard, queue_ms=round(1000 * (started - queued_at)),
+                                 stt_ms=round(1000 * (recognized_at - started)),
+                                 delivery_ms=round(1000 * (time.monotonic() - recognized_at))))
         finally:
             own.close()
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
-    ear, pcm, quiet_left, why, checked, busy = Ear('listen'), bytearray(), 0.0, 'ended', 0, False
+    ear, pcm, quiet_left, why, checked, busy = Ear('listen', quiet_end=1.8), bytearray(), 0.0, 'ended', 0, False
     cue('start', play)
-    speak('대화 모드예요. 끝내려면 단축키를 한 번 누르거나, 그만 들어, 라고 하세요.')
+    if pinned:
+        speak('세션을 고정했어요.')
     was = False
     try:
         for chunk in source:
-            now = bool(stopped())
+            stop_reason = stopped()
+            now = bool(stop_reason)
             if now and not was:
+                if ear.heard and stop_reason != 'cancel':
+                    enqueue()
                 why = 'stopped'
                 break
             was = now
@@ -568,22 +762,32 @@ def converse(store, environ, source, stopped, transcriber, speak, typer=None, co
             if checked % 4 == 1:                        # five times a second is enough to hear Orbit start talking
                 busy = speaking()
             if busy:
-                ear, pcm, quiet_left = Ear('listen'), bytearray(), TAIL
+                if ear.heard:
+                    enqueue()
+                ear, pcm, quiet_left = Ear('listen', quiet_end=1.8), bytearray(), TAIL
                 continue
             if quiet_left > 0:
                 quiet_left -= STEP
                 continue
             pcm += chunk
+            was_heard = ear.heard
             end = ear.feed(level(chunk))
+            if ear.heard and not was_heard:
+                selected = selected_session(store, environ, run)
             if end == 'nothing':                         # a quiet room: start again, nothing said
-                ear, pcm = Ear('listen'), bytearray()
+                ear, pcm = Ear('listen', quiet_end=1.8), bytearray()
             elif end in ('quiet', 'limit'):
-                jobs.put(bytes(pcm))
-                ear, pcm = Ear('listen'), bytearray()
+                if ear.heard:
+                    enqueue()
+                ear, pcm = Ear('listen', quiet_end=1.8), bytearray()
     except KeyboardInterrupt:
         why = 'stopped'
     jobs.put(None)
-    thread.join(timeout=180)
+    thread.join()
+    if pending:
+        remaining = '\n\n'.join(' '.join(parts) for parts in pending.values())
+        if (copy or clipboard)(remaining):
+            speak('보내지 않은 내용은 클립보드에 보관했어요.')
     if ended.is_set():
         why = 'said stop'
     elif broken.is_set():
@@ -593,7 +797,7 @@ def converse(store, environ, source, stopped, transcriber, speak, typer=None, co
         speak('대화 모드를 껐어요.')
     else:
         speak('대화 모드를 끌게요.')
-    return {'how': 'continuous', 'ended': why, 'turns': done, 'did': 'conversation'}
+    return {'how': mode, 'ended': why, 'turns': done, 'did': 'conversation'}
 
 
 def _slot(home):

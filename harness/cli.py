@@ -157,7 +157,7 @@ def main(argv=None):
                                               '[--voice NAME] [--sentences N] [--allow-remote]. "claude tap|hold|off|on" '
                                               'sets Claude Code\'s own /voice (what you say) as "/voice tap|hold|off" '
                                               'does, also said as "보이스 탭으로", "보이스 홀드로", "클로드 보이스 꺼". '
-                                              '"listen auto|hold|listen|continuous" sets how Orbit\'s own listening '
+                                              '"listen auto|hold|listen|continuous|pinned|walkie" sets how Orbit\'s own listening '
                                               'is called by the shortcut (auto, built in: a tap listens once, held '
                                               'listens while held, two taps start the conversation; also said: '
                                               '"올빗 듣기 홀드로"); "hotkey on [--key K]|off|status" the shortcut that '
@@ -183,8 +183,8 @@ def main(argv=None):
                                                'end), write it down on this Mac (cosmos-orbit voice install whisper), '
                                                'then move to the session named or send it to the Claude Code or Codex '
                                                'pane the keyboard is in, and say what was done')
-    listen_cmd.add_argument('--how', choices=('hold', 'listen', 'continuous'), help='built in: cosmos-orbit voice '
-                            'listen (auto is listen here: there is no press to time); continuous: on until stopped '
+    listen_cmd.add_argument('--how', choices=('hold', 'listen', 'continuous', 'pinned', 'walkie'), help='built in: cosmos-orbit voice '
+                            'listen (auto is listen here: there is no press to time); walkie: hold to talk; pinned: keep the starting session; continuous: follow selection until stopped '
                             '(Enter, --stop, or say "그만 들어")')
     listen_cmd.add_argument('--stop', action='store_true', help='end every listening now (a continuous one too)')
     listen_cmd.add_argument('--english', action='store_true', help='written down as English (built in: Korean)')
@@ -1081,11 +1081,11 @@ def main(argv=None):
                 if args.text:
                     how = listen.how_value(args.text)
                     if how not in listen.SHORTCUT_HOWS:
-                        raise ValueError('cosmos-orbit voice listen auto|hold|listen|continuous')
+                        raise ValueError('cosmos-orbit voice listen auto|hold|listen|continuous|pinned|walkie')
                     result = voice.set_listen(store, how)
                     result['said'] = voice.SAID_ON_LISTEN[how]
                 else:
-                    result = {'listen': listen.how_now(store), 'set': 'cosmos-orbit voice listen auto|hold|listen|continuous (or say '
+                    result = {'listen': listen.how_now(store), 'set': 'cosmos-orbit voice listen auto|hold|listen|continuous|pinned|walkie (or say '
                                                                       '"올빗 듣기 홀드로")'}
             elif args.action == 'hotkey':
                 from . import hotkey
