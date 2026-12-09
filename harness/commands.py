@@ -42,7 +42,7 @@ GROUPS = [
          'vitest, next build, xcodebuild, docker build, …) the PreToolUse hook measures the memory the kernel can still '
          'give, its pressure and the free disk, and what that kind of command took here (learned from its running '
          'processes, every call and every round); when there is no room beside the ones running it is refused with the '
-         'reason and waits. One alone always starts unless the kernel reports critical pressure (warn: one at a time). Under pressure or with the disk '
+         'reason and waits. One alone always starts unless the kernel reports critical pressure (warn: a fifth of the memory kept back). Under pressure or with the disk '
          'under half the memory, no idle session is woken (machine_busy). Built in on; ORBIT_MACHINE=off as a command '
          'prefix runs one anyway. Without a value: what is measured now, the sizes learned, what runs, recent grants '
          'and refusals.'),

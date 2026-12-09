@@ -10,7 +10,7 @@ The machine is replaced by fixtures (a snapshot and a process table), so every r
 
   ① what is heavy: type checks, builds, suites, a command run through offload; a process by what ps shows of it
     (an interpreter running .../tsc); controls: rg, echo, git, an editor's tsserver, an MCP server
-  ② critical kernel memory pressure refuses even alone; warn lets one run at a time
+  ② critical kernel memory pressure refuses even alone; warn keeps a fifth of the memory back beside another one
   ③ one alone always starts without pressure: with little memory free, with the disk nearly full
   ④ beside a running one: refused when the room left is less than what that kind took here (learned from the running
     process tree), allowed when it fits; refused when the disk is under half the memory
@@ -146,9 +146,20 @@ def run(base):
     check('…the reason says to wait, and the way round is the user\'s to choose', 'Wait for one to finish' in reason(out)
           and 'Only if the user tells you' in reason(out), reason(out))
     out = machine.gate(store.home, 'claude', payload(root, 'npm run typecheck', 'c-p2'),
+                       probe={'snapshot': snap(9 * GB, 'warn'), 'processes': tsc_tree()})
+    check('warn beside a running one with too little room past a fifth kept back: refused, the reason says warn',
+          refused(out) and 'no room' in reason(out) and 'warn' in reason(out) and '4.8 GB kept' in reason(out), out)
+    store.db.execute('DELETE FROM machine_grants')
+    store.db.commit()
+    out = machine.gate(store.home, 'claude', payload(root, 'npm run typecheck', 'c-p2b'),
                        probe={'snapshot': snap(14 * GB, 'warn'), 'processes': tsc_tree()})
-    check('warn beside a running one: refused, one at a time', refused(out) and 'warn' in reason(out)
-          and 'one heavy command at a time' in reason(out), out)
+    check('…warn beside a running one with room past the fifth: it starts (was: one at a time, 309 of 663 refused '
+          'in two days on a 48 GB Mac with 20 GB free)', out is None, out)
+    store.db.execute('DELETE FROM machine_grants')
+    store.db.commit()
+    out = machine.gate(store.home, 'claude', payload(root, 'npm run typecheck', 'c-p2c'),
+                       probe={'snapshot': snap(9 * GB), 'processes': tsc_tree()})
+    check('…control: the same 9 GB without pressure keeps a tenth and starts', out is None, out)
     store.db.execute('DELETE FROM machine_grants')
     store.db.commit()
     out = machine.gate(store.home, 'claude', payload(root, 'npm run typecheck', 'c-p3'),
