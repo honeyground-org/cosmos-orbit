@@ -554,7 +554,7 @@ settles the question and frees the items it held.
 - A session follows the task whose ledger it writes (`done`, `evidence`, `claim`). Measured 2026-12-07 11:37: a
   session bound to a task waiting for the user worked on a new one and was let stop with that one's items open. A
   request it typed into the waiting task then leaves it, and that task waits on its question again.
-- The patrol and the supervisor wake an idle session under memory pressure "warn" (heavy commands stay refused); only
+- The patrol and the supervisor wake an idle session under memory pressure "warn" (heavy commands keep a fifth of the memory back); only
   "critical" or a nearly full disk holds them back. This Mac read "warn" through the working day, and in the seven
   days before, the patrol continued no session. Why a session was not continued is recorded (`patrol_outcome`), and
   a task with work left and no session is told once.
@@ -960,8 +960,9 @@ Before a heavy command (a test suite as offload knows them, a type check, a buil
 
 The rule uses shares of the memory, not numbers about one machine. Under critical kernel pressure the command is refused.
 Otherwise one heavy command always starts when no other runs (waiting would wait for nothing). Beside another one it is
-refused while the kernel reports pressure (warn: one at a time), when the free disk is under half the memory, or when the memory left after the reserved places and a tenth kept
-for the system is less than what that kind took here. Parallel hooks decide one at a time (`BEGIN IMMEDIATE`), so six
+refused when the free disk is under half the memory, or when the memory left after the reserved places and a tenth kept
+for the system (a fifth while the kernel reports pressure warn; until 2026-12-10 warn meant one at a time, which on a
+48 GB Mac with 20 GB free refused 309 of 663 heavy commands in two days) is less than what that kind took here. Parallel hooks decide one at a time (`BEGIN IMMEDIATE`), so six
 subagents asking at once get the places there are, not six. A refusal names what runs and asks the session to wait or do
 other work; the way round is for the user to choose. Where nothing can be measured nothing is refused.
 

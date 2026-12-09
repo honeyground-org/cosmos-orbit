@@ -22,10 +22,14 @@ Measured at the call, with no number about one machine written down:
 
 The rule: refuse when the kernel reports critical pressure; otherwise one heavy command may always start when none other
 runs or was just granted (waiting then would wait for nothing, and a full disk does not empty by waiting). Beside another
-one, refuse while the kernel reports pressure (warn: one at a time), when the free disk is below DISK_SHARE of the memory,
-or when what the system can give, less the reserved places and FLOOR_SHARE of the memory, is less than the kind's size.
-Warn alone does not refuse (measured 2026-11-30 22:51-23:10: warn held for over 15 minutes at 44 % free with 2.8 GB of
-swap, and refusing every heavy command then stopped every session's builds and tests). Where nothing can be measured (another system, a failed
+one, refuse when the free disk is below DISK_SHARE of the memory, or when what the system can give, less the reserved
+places and FLOOR_SHARE of the memory (WARN_FLOOR_SHARE while the kernel reports pressure warn), is less than the kind's
+size. Warn alone does not refuse (measured 2026-11-30 22:51-23:10: warn held for over 15 minutes at 44 % free with 2.8 GB
+of swap, and refusing every heavy command then stopped every session's builds and tests). Nor does warn beside another
+one any more: it was "one at a time" until 2026-12-10, when on a 48 GB Mac warn held for hours at 43-44 % free (20 GB)
+and refused 309 of 663 heavy commands in two days (a Gradle build beside an xcodebuild of 0.1 GB), against 3 refused for
+room; warn now keeps a fifth of the memory back instead (20 GB free
+then leaves room for one 7.4 GB Gradle build beside what runs, not for two). Where nothing can be measured (another system, a failed
 probe) nothing is refused.
 
 A process is recognised by its command line as ps shows it: the shell line itself, or the program an interpreter runs
@@ -47,6 +51,7 @@ import time
 SETTING = 'machine'
 ENV = 'ORBIT_MACHINE'
 FLOOR_SHARE = 0.10         # memory left to the system and the apps the user is looking at
+WARN_FLOOR_SHARE = 0.20    # the same while the kernel reports pressure warn: room is judged, more is kept back
 DISK_SHARE = 0.5           # free disk below half the memory: paging out the memory has nowhere to go
 UNMEASURED_SHARE = 0.125   # a kind never measured here is taken to need an eighth of the memory
 RESERVE_SECONDS = 120      # a granted command's processes reach their size within this
@@ -344,7 +349,8 @@ def verdict(store, kind, measured, jobs, now=None, call=None, session=None):
     now = time.time() if now is None else now
     total, available = measured['total'], measured['available']
     wanted, how = need(store, kind, total, now)
-    floor = int(total * FLOOR_SHARE)
+    warn = measured['pressure'] == 'warn'
+    floor = int(total * (WARN_FLOOR_SHARE if warn else FLOOR_SHARE))
     disk_floor = int(total * DISK_SHARE)
     if store.db.in_transaction:
         store.db.commit()
@@ -366,14 +372,13 @@ def verdict(store, kind, measured, jobs, now=None, call=None, session=None):
             why = 'the kernel reports memory pressure (critical)'
         elif alone:
             why = None                                   # the only one: waiting would wait for nothing
-        elif measured['pressure'] == 'warn':
-            why = 'the kernel reports memory pressure (warn): one heavy command at a time'
         elif measured.get('disk_free') is not None and measured['disk_free'] < disk_floor:
             why = 'the disk has %s free, under half the memory (%s), so the system cannot page out' % (
                 _gb(measured['disk_free']), _gb(disk_floor))
         elif room < wanted:
-            why = 'no room: %s free, %s held for commands just started, %s kept for the system; a %s took %s here' % (
-                _gb(available), _gb(reserved), _gb(floor), kind,
+            why = 'no room: %s free, %s held for commands just started, %s kept for the system%s; a %s took %s here' % (
+                _gb(available), _gb(reserved), _gb(floor),
+                ' (a fifth: the kernel reports memory pressure warn)' if warn else '', kind,
                 _gb(wanted) + ('' if how == 'measured' else ' (not measured yet: an eighth of the memory)'))
         allowed = why is None
         store.db.execute('INSERT OR REPLACE INTO machine_grants(call, kind, bytes, at, session, state, why) '

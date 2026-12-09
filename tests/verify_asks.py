@@ -233,7 +233,7 @@ def main():
     kept = [e for e in store.events(t5) if e['kind'] == 'patrol_outcome' and e['payload'].get('session') == 'ghost']
     check('a session it could not send back: the reason is recorded, once while it stays the same', len(kept) == 1, kept)
 
-    print('⑪ an idle session is woken under "warn" pressure (heavy commands stay refused); not under "critical"')
+    print('⑪ an idle session is woken under "warn" pressure (heavy commands keep a fifth back); not under "critical"')
     from harness import machine
     snap = lambda p: {'snapshot': {'pressure': p, 'disk_free': 500, 'total': 1000}}
     check('warn: wake (7 days of warn, 0 continues), critical: no wake, normal: wake',
