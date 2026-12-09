@@ -310,11 +310,11 @@ def run(base):
     task = attach.create(store, root, 'Type-check the export module', 'claude', 'S-H', done=['D1 the export type-checks'])
     hook_input = json.dumps(payload(root, 'npm run typecheck', 'c-h1', session='S-H'))
     printed = io.StringIO()
-    with patch.object(machine, 'snapshot', return_value=snap(14 * GB, 'warn')), \
+    with patch.object(machine, 'snapshot', return_value=snap(9 * GB, 'warn')), \
             patch.object(machine, 'processes', return_value=tsc_tree()), contextlib.redirect_stdout(printed):
         offload.pre_tool_main(store.home, 'claude', io.StringIO(hook_input))
     out = json.loads(printed.getvalue()) if printed.getvalue().strip() else None
-    check('the PreToolUse entry answers with the refusal', refused(out) and 'pressure' in reason(out), printed.getvalue())
+    check('the PreToolUse entry answers with the refusal', refused(out) and 'no room' in reason(out), printed.getvalue())
     events = [e for e in store.events(task['id']) if e['kind'] == 'machine_refused']
     check("…recorded on the session's task with what ran", len(events) == 1 and events[0]['payload'].get('why')
           and events[0]['payload']['running'][0]['pid'] == 5000, events)
