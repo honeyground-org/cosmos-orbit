@@ -26,13 +26,18 @@ HOOK_EVENTS = (('SessionStart', 'session-start', 20), ('UserPromptSubmit', 'prom
 # from its transcript at the next prompt. PreToolUse (shell calls only, offload.py): both hosts have it, with the same
 # output contract (Claude Code 2.1.327 hook docs; codex-cli 0.167.1's embedded pre-tool-use schema, matcher alias Bash).
 PRE_TOOL = ('PreToolUse', 'pre-tool', 5)
-HOST_EVENTS = {'claude': HOOK_EVENTS + (('SessionEnd', 'session-end', 10), ('StopFailure', 'stop-failure', 10), PRE_TOOL),
-               'codex': HOOK_EVENTS + (PRE_TOOL,)}
-HOOK_MATCHERS = {'PreToolUse': 'Bash'}  # every other event takes every occurrence
+# PostToolUse (lean.py): a large output from an outside source is kept whole in Orbit's index and the session gets its
+# shape and the parts that match. Claude Code replaces any tool's output (updatedToolOutput, in the tool's own shape);
+# Codex 0.177 replaces MCP output only (updatedMCPToolOutput), so its matcher takes MCP calls only.
+POST_TOOL = ('PostToolUse', 'post-tool', 10)
+HOST_EVENTS = {'claude': HOOK_EVENTS + (('SessionEnd', 'session-end', 10), ('StopFailure', 'stop-failure', 10), PRE_TOOL,
+                                        POST_TOOL),
+               'codex': HOOK_EVENTS + (PRE_TOOL, POST_TOOL)}
+HOOK_MATCHERS = {'PreToolUse': 'Bash', 'PostToolUse': 'mcp__.*'}  # every other event takes every occurrence
 # Claude Code's PreToolUse also takes the Agent call (Task: its earlier name): subagents.py counts a session's subagents
 # there and refuses the one past the limit. Codex has no such call; its matcher stays the shell's.
-HOST_MATCHERS = {'claude': {'PreToolUse': 'Bash|Agent|Task'}}
-QUIET_EVENTS = ('PreToolUse',)          # runs on every shell call: no status line
+HOST_MATCHERS = {'claude': {'PreToolUse': 'Bash|Agent|Task', 'PostToolUse': 'mcp__.*|WebFetch|Bash'}}
+QUIET_EVENTS = ('PreToolUse', 'PostToolUse')   # run on every matched call: no status line
 CLOSED = ('verified', 'stalled', 'interrupted', 'closed')  # closed: untouched for 12 h, or continued elsewhere (lifecycle)
 CLAIM_WORDS = re.compile(r'(완료|끝났|마쳤|구현했|수정했|반영했|\bdone\b|completed|finished|implemented|all set|\bfixed\b|verified)', re.I)
 # The claim words, negated in the same clause: '완료로 주장하지 않습니다', '완료로 기록한 건 없어요', 'not done yet'.
@@ -379,7 +384,7 @@ def hook_entries(host, home=None):
 # `hooks install --home H` writes `cosmos-orbit --home H hook …`, which HOOK_MARK alone does not find: such hooks were
 # installed again beside themselves, never uninstalled, and reported missing (found 2026-11-18 driving the CLI).
 HOOK_COMMAND = re.compile(r'cosmos-orbit\b.*\shook\s+(?:session-start|prompt|stop|pre-compact|session-end|stop-failure'
-                          r'|pre-tool)\b')
+                          r'|pre-tool|post-tool)\b')
 
 
 def _is_ours(entry):
@@ -1882,6 +1887,16 @@ def handle(store, event, payload, host):
                         spec, hookEventName='SessionStart', additionalContext=(context + '\n' if context else '') + line))
             except Exception as error:  # noqa: BLE001 - never at the cost of the hook
                 hook_log(store, 'subagent guidance skipped: ' + repr(error)[:200])
+            try:  # Lean on for this session: what reaches the model instead of a large outside output (lean.py)
+                from .lean import session_line
+                line = session_line(store, payload, host)
+                spec = (output or {}).get('hookSpecificOutput') or {}
+                context = spec.get('additionalContext')
+                if line and (not context or len(context) + 1 + len(line) <= BRIEF_LIMIT):
+                    output = dict(output or {}, hookSpecificOutput=dict(
+                        spec, hookEventName='SessionStart', additionalContext=(context + '\n' if context else '') + line))
+            except Exception as error:  # noqa: BLE001 - never at the cost of the hook
+                hook_log(store, 'lean line skipped: ' + repr(error)[:200])
         if event == 'prompt' and not (output or {}).get('decision'):
             try:  # a fresh conversation that took a task over says so on screen, once (continuity.takeover_notice)
                 from .continuity import takeover_notice

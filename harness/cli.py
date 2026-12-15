@@ -374,7 +374,7 @@ def main(argv=None):
                              help='the point for every session of one host (built in: claude 300k, codex 250k; Claude Code is capped at 300k, Codex at 80%% of its window)')
     hook_cmd = sub.add_parser('hook', help=argparse.SUPPRESS)
     hook_cmd.add_argument('event', choices=('session-start', 'prompt', 'stop', 'pre-compact', 'session-end', 'stop-failure',
-                                            'pre-tool'))
+                                            'pre-tool', 'post-tool'))
     hook_cmd.add_argument('--host', choices=('claude', 'codex'), default='claude')
     offload_cmd = sub.add_parser('offload', help='Run a test suite outside the conversation (run -- ARGV | run --shell CMD: '
                                                  'a short summary back, the full log on disk, no model) and the hook that '
@@ -392,6 +392,35 @@ def main(argv=None):
     offload_cmd.add_argument('--timeout', type=float, help='run: stop the command after this many seconds (exit 124)')
     offload_cmd.add_argument('--label', help='run: a name for the log file and the summary')
     offload_cmd.add_argument('--shell', dest='shell_command', metavar='STRING', help='run: a shell pipeline instead of argv after --')
+    lean_cmd = sub.add_parser('lean', help='Keep a large output from an outside source (MCP, WebFetch, network shell) '
+                                           'outside the conversation: on | off | measure | reset for this session '
+                                           '(default) or --global, --at 6k, --digest 2400; show REF [--grep RE | '
+                                           '--lines A-B | --json PATH | --chunk N]; search WORDS [--ref REF]; stats; '
+                                           'run -- ARGV; put [WORDS] (stdin or --file: an output a Code Mode script '
+                                           'holds); without a value: what applies here')
+    lean_cmd.add_argument('action', nargs='?', choices=('on', 'off', 'measure', 'reset', 'status', 'show', 'search',
+                                                        'stats', 'run', 'put'))
+    lean_cmd.add_argument('words', nargs='*', help='show: the REF · search: the words · put: what you look for in it')
+    lean_cmd.add_argument('--file', help='put: read the output from this file instead of stdin')
+    lean_cmd.add_argument('--for', dest='intent', help='put: the words you look for in it (they pick the parts shown)')
+    lean_cmd.add_argument('--session', nargs='?', const='', default=None, metavar='ID',
+                          help='this session (default when one is found here) or the session ID given')
+    lean_cmd.add_argument('--global', dest='global_default', action='store_true', help='every session (<home>/settings.json)')
+    lean_cmd.add_argument('--at', help='the output size from which Lean steps in, e.g. 6k')
+    lean_cmd.add_argument('--digest', help='how much reaches the conversation instead, in characters, e.g. 2400')
+    lean_cmd.add_argument('--grep', help='show: lines that match this regular expression')
+    lean_cmd.add_argument('--context', type=int, default=0, help='show --grep: lines around each match')
+    lean_cmd.add_argument('--lines', help='show: a line range, e.g. 120-180')
+    lean_cmd.add_argument('--json', dest='json_path', metavar='PATH', help='show: values at a JSON path, e.g. items[*].title')
+    lean_cmd.add_argument('--chunk', type=int, help='show: one chunk by number')
+    lean_cmd.add_argument('--max', type=int, help='show: at most this many characters (default 12000)')
+    lean_cmd.add_argument('--ref', help='search: only this output')
+    lean_cmd.add_argument('--limit', type=int, default=5, help='search: at most this many chunks')
+    lean_cmd.add_argument('--days', type=int, default=7, help='stats: this many days back')
+    lean_cmd.add_argument('--cwd', help='run: the folder to run in')
+    lean_cmd.add_argument('--timeout', type=float, help='run: stop after this many seconds (exit 124)')
+    lean_cmd.add_argument('--label', help='run: a name for the output')
+    lean_cmd.add_argument('--shell', dest='shell_command', metavar='STRING', help='run: a shell pipeline instead of argv after --')
     result = sub.add_parser('result')
     result.add_argument('id')
     result.add_argument('--file')
@@ -474,7 +503,7 @@ def main(argv=None):
     recover.add_argument('--keep-current-files', required=True, action='store_true')
     argv = list(sys.argv[1:] if argv is None else argv)
     passthrough = []
-    if '--' in argv and any(word in ('route', 'offload') for word in argv[:argv.index('--')]):
+    if '--' in argv and any(word in ('route', 'offload', 'lean') for word in argv[:argv.index('--')]):
         # `route run NAME -- ARGS`: ARGS go to the host program as they are · `offload run -- ARGV`: the command to run
         cut = argv.index('--')
         argv, passthrough = argv[:cut], argv[cut + 1:]
@@ -513,6 +542,28 @@ def main(argv=None):
         # Every shell call runs this: decided before the store is opened, silent unless it matters (offload.py).
         from .offload import pre_tool_main
         return pre_tool_main(args.home, args.host)
+    if args.command == 'hook' and args.event == 'post-tool':
+        # Every matched call runs this: silent unless a large outside output is shortened (lean.py).
+        from .lean import post_tool_main
+        return post_tool_main(args.home, args.host)
+    if args.command == 'lean' and args.action in ('show', 'search'):
+        # Reading a kept output back needs no Orbit store: only the lean index.
+        from . import lean
+        home = Path(args.home or os.environ.get('HARNESS_HOME', '~/.local/share/local-harness')).expanduser()
+        try:
+            if args.action == 'show':
+                if len(args.words) != 1:
+                    raise ValueError('lean show takes one REF, such as L3f9a2c1')
+                print(lean.show(home, args.words[0], args.grep, args.lines, args.json_path, args.chunk,
+                                args.max or lean.SHOW_CHARS, args.context))
+            else:
+                print(lean.search(home, ' '.join(args.words), args.ref, args.limit))
+        except Exception as error:  # noqa: BLE001 - a bad REF, range or pattern is the user's to fix: say which
+            if not isinstance(error, ValueError) and type(error).__name__ != 'error':
+                raise
+            print('error: ' + str(error), file=sys.stderr)
+            return 2
+        return 0
     store = Store(args.home)
     if args.command == 'hook':
         # Host hook: stdin carries the event JSON; stdout carries one JSON object or nothing. Exit 0 always.
@@ -904,6 +955,42 @@ def main(argv=None):
                 changed = offload.configure(store, scope, session, args.host or host or 'claude', mode, args.at,
                                             args.model, reset=args.action == 'reset')
             result = offload.view(store, session, args.host or host, how, changed=changed)
+        elif args.command == 'lean':
+            from . import lean
+            from .offload import here_session
+            session, host, how = here_session(store, args.session or None)
+            if args.action == 'run':
+                code, text = lean.run(store, passthrough, args.shell_command, args.cwd, args.timeout, args.label, session)
+                print(text)
+                return code
+            if args.action == 'put':
+                if args.file:
+                    text = Path(args.file).expanduser().read_text(encoding='utf-8', errors='replace')
+                else:
+                    text = sys.stdin.read() if not sys.stdin.isatty() else ''
+                print(lean.put(store, text, args.label, session, ' '.join(args.words + ([args.intent] if args.intent else [])),
+                               args.cwd))
+                return 0
+            if passthrough or args.shell_command:
+                raise ValueError('a command is given to `cosmos-orbit lean run`')
+            if args.action == 'stats':
+                result = lean.stats(store.home, args.days)
+            else:
+                mode = args.action if args.action in ('on', 'off', 'measure') else None
+                changed = None
+                if mode or args.at is not None or args.digest is not None or args.action == 'reset':
+                    if args.global_default and args.session is not None:
+                        raise ValueError('Choose --session or --global, not both')
+                    if args.global_default:
+                        scope = 'global'
+                    elif session:
+                        scope = 'session'
+                    else:
+                        raise ValueError('No session found here (no CLAUDE_CODE_SESSION_ID, CODEX_THREAD_ID or known '
+                                         'pane); add --global, or --session ID')
+                    changed = lean.configure(store, scope, session, mode, args.at, args.digest,
+                                             reset=args.action == 'reset')
+                result = lean.view(store, session, how, changed=changed)
         elif args.command == 'context':
             from .attach import project_root, current_task
             from . import continuity

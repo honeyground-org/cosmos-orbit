@@ -140,7 +140,8 @@ def user_patterns(section):
     return [p for p in patterns if isinstance(p, str)] if isinstance(patterns, list) else []
 
 
-SESSION_TABLES = ('offload_sessions', 'handoff_sessions')  # handoff_sessions: continuity's mid-turn notice and ceiling
+# handoff_sessions: continuity's mid-turn notice and ceiling · lean_sessions: lean.py's switch for one session
+SESSION_TABLES = ('offload_sessions', 'handoff_sessions', 'lean_sessions')
 
 
 def session_override(store, session, table='offload_sessions'):
