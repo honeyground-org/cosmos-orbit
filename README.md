@@ -937,6 +937,78 @@ tmux pane; with none of them the command asks for `--global`. Session overrides 
 `cosmos-orbit offload off --global` (or `reset --global`, since off is the built-in mode); `cosmos-orbit hooks
 uninstall` removes the hook altogether.
 
+## Large outside outputs kept outside the conversation: lean
+
+Every tool result stays in the conversation and is re-read on every later request. A browser snapshot, a GitHub API
+reply or an MCP search result is often 20-200 KB, of which the session needs a few lines. context-mode
+(github.com/mksglu/context-mode, Elastic License 2.0: none of its code is used here, only the measured idea) showed
+both sides: on outputs of 10 KB and more, the median 99.4% of the bytes never needed to reach the model, while on small
+tasks its nine tool schemas cost about 6% more tokens, on some large tasks the model spent extra turns fetching what
+had been held back (+29%, +74%), and source reading or debugging gained close to nothing (the model needs the exact
+lines there).
+
+So Lean shortens **outside sources only**: MCP tools (except `mcp__brain__` and `mcp__codebase-memory-mcp__`, local
+reading), `WebFetch`, and shell commands whose last stage starts with a network command (`curl`, `wget`, `gh` but not
+`gh auth|config|...`, `aws`, `gcloud`, `kubectl`, `vercel`, ...: `cd x && curl URL | jq .` is the network, `curl -o f
+URL && python3 parse.py f` is not). Read, Grep, Edit and every other shell command are never touched, nor are errors,
+images or interrupted output. It adds **no tool** to the session (no schema cost); the way back is a shell command.
+
+From the trigger size (6 KB), the PostToolUse hook keeps the whole output in a local SQLite index
+(`<home>/lean/lean.db`, FTS5, the newest 500 outputs, at most 30 days) and the model receives instead, in at most
+2,400 characters: the output's shape (JSON keys, the main list and its item keys, or a text's first lines), an index of
+the list's short fields (ids, numbers, titles, states), the chunks that match the call and the user's last prompt
+(BM25, shown around the matching words), a REF, and the commands to read the rest:
+
+```sh
+cosmos-orbit lean show L3f9a2c1                         # the whole output, verbatim (--max to raise the 12k cap)
+cosmos-orbit lean show L3f9a2c1 --json 'items[*].title' # values at a JSON path
+cosmos-orbit lean show L3f9a2c1 --grep 'timeout|5\d\d' --context 2
+cosmos-orbit lean show L3f9a2c1 --lines 120-180 | --chunk 7
+cosmos-orbit lean search 'payment step' [--ref L3f9a2c1]
+cosmos-orbit lean stats [--days 7]                      # bytes the outputs had, delivered instead, read back
+```
+
+**Hosts** (checked against the installed binaries, 2026-12-15). Claude Code 2.1.347 replaces any tool's output from a
+PostToolUse hook (`updatedToolOutput`, in the tool's own shape; a mismatched shape keeps the original), so Lean covers
+MCP, WebFetch and network shell commands there (live: `claude -p` with an MCP server and with `curl`, 61 KB replies
+became 2.5 KB digests that held the answer, and the model answered from them). Codex 0.177.4 takes
+`updatedMCPToolOutput` only, and live it made every MCP call from inside an `exec` script (`tool_use_id` `exec-...`),
+even with `code_mode = false` in `config.toml`; the script received the original output whatever the hook returned. So
+in Codex Lean stays out of those calls and only a direct MCP call would be shortened; Codex already cuts long output
+itself (a 61 KB reply reached the model as about 44 KB with a truncation warning). **Code Mode** (Claude Code's REPL,
+Codex's exec): a script receives each tool's output and returns what it chooses, so the hook stays out; replacing the
+output would break the script. A script that fetched something large pipes it through Lean itself:
+
+```sh
+curl -s https://api.example.com/items | cosmos-orbit lean put --label items --for 'payment errors'
+cosmos-orbit lean put --file reply.json                 # an output the script already saved
+cosmos-orbit lean run --label issues -- gh api repos/o/r/issues --paginate   # run it here; exit code kept
+```
+
+`put` and `run` work whatever the mode (they are explicit) and print a small output as it is. When Lean is on, a
+session starts with one line saying what changed and the way back (in Code Mode: the `put` form).
+
+**Where it pays, measured on this machine** (`scripts/measure_lean.py`, the last 30 days of Claude Code and Codex
+transcripts, read only): about 99% of the work ran in Code Mode, where scripts already return only what they choose.
+Of Code Mode's large results, code reading was 78% (Claude) and 64% (Codex), outside data 14.5% and 24%. Piping the
+large outside fetches through `lean put` would have cut what was re-read by about 6% (Claude) and 19% (Codex), an upper
+bound; in plain sessions, 40 of 60 WebFetch results were large and Lean cuts their bytes by 87%. Run the script to see
+your own numbers.
+
+```sh
+cosmos-orbit lean                                      # what applies here and where each value came from
+cosmos-orbit lean on|off|measure                       # this session; --global for every session
+cosmos-orbit lean --at 10k --digest 3000 [--global]    # the trigger size, and what reaches the model instead
+cosmos-orbit lean reset [--session ID | --global]      # back to the next scope
+export ORBIT_LEAN=on                                   # one terminal (mode only)
+```
+
+Precedence, highest first: this session → `ORBIT_LEAN` → global (`<home>/settings.json`, section `lean`: also
+`skip`, regular expressions of tools to leave alone, and `patterns`, of shell commands to treat as the network) → built
+in (**off**, 6k, 2,400). `measure` changes nothing and records what Lean would have done (`lean stats`). The hook comes
+with `cosmos-orbit hooks install` (Claude Code matcher `mcp__.*|WebFetch|Bash`, Codex `mcp__.*`) and returns at once
+when Lean is off; `hooks uninstall` removes it. Checked by `tests/verify_lean.py`.
+
 ## The machine's room: heavy commands wait their turn
 
 Every limit Orbit had was per session (at most 5 subagents at once, one handoff point each). On 2026-11-30 21:44

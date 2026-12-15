@@ -454,10 +454,10 @@ def install(env, base, repo, store):
           and 'statusMessage' not in mine[0]['hooks'][0], mine)
     check('control: the user\'s own PreToolUse hook is kept', foreign in claude.get('PreToolUse', []))
     counts = {k: len([e for e in v if ours(e)]) for k, v in claude.items()}
-    check('installed twice with --home: every event holds exactly one of ours (no duplicates)',
-          len(counts) == 7 and set(counts.values()) == {1}, counts)
-    check('control: the other events keep matcher ""', all(e['matcher'] == '' for k, v in claude.items() if k != 'PreToolUse'
-                                                          for e in v if ours(e)))
+    check('installed twice with --home: every event holds exactly one of ours (no duplicates; 8 with lean\'s PostToolUse)',
+          len(counts) == 8 and set(counts.values()) == {1}, counts)
+    check('control: the other events keep matcher ""', all(e['matcher'] == '' for k, v in claude.items()
+                                                          if k not in ('PreToolUse', 'PostToolUse') for e in v if ours(e)))
     codex_ours = [e for e in codex.get('PreToolUse', []) if ours(e)]
     check('Codex gets the same PreToolUse hook (--host codex)', len(codex_ours) == 1 and codex_ours[0]['matcher'] == 'Bash'
           and '--host codex' in codex_ours[0]['hooks'][0]['command'], codex.get('PreToolUse'))
