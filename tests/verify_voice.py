@@ -55,6 +55,7 @@ for name in ('ORBIT', 'COSMOS_ORBIT', 'ORBIT_VOICE', 'ORBIT_VOICE_ENGINE', 'CLAU
              'TMUX', 'TMUX_PANE', 'CMUX_SURFACE_ID', 'CMUX_PANEL_ID', 'CMUX_WORKSPACE_ID', 'CMUX_BUNDLED_CLI_PATH',
              'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CONFIG_DIR', 'CLAUDE_PROJECT_DIR'):
     os.environ.pop(name, None)
+os.environ['CODEX_HOME'] = tempfile.mkdtemp(prefix='orbit-codex-')   # never the user's own Codex: a voice conversation going on there makes every reading wait (voice.py)
 
 from harness import attach, go, voice  # noqa: E402
 from harness.store import Store  # noqa: E402

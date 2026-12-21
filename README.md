@@ -1308,6 +1308,13 @@ waits until the microphone closes. `cosmos-orbit voice status` shows where answe
 devices are read from Core Audio (macOS; nothing to install). Checked by `tests/verify_voice.py` (a fake cmux, a
 fake speech engine and a fake earphone and microphone, with controls, then the real Core Audio and say).
 
+A voice conversation has no end: in Codex's `/voice` or the ChatGPT / Codex desktop app's conversation mode a turn ends
+at every pause and the conversation's own voice says each answer. So a Codex turn that ends inside an open conversation
+says nothing, and any other reading (a Claude Code session finishing meanwhile) waits while one goes on and is read
+once it closes, or dropped if it goes on past a minute. Orbit reads this from what Codex writes into its transcripts
+under `~/.codex/sessions` (`realtime_session_started` … `realtime_session_closed`; one not written to for ten minutes
+is taken as over); checked by `tests/verify_voice_conversation.py`.
+
 ### Orbit's own listening: a shortcut, then a move or a message
 
 `cosmos-orbit listen` listens once, only when called: it records from the default microphone (ffmpeg), writes it down
