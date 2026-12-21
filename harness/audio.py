@@ -145,3 +145,10 @@ def wireless(route):
 
 def same(first, second):
     return bool(first and second) and first.get('id') == second.get('id')
+
+
+def conversations():
+    """Voice conversations going on now (Codex's /voice, the ChatGPT or Codex desktop app's): the Codex transcripts
+    that hold one open (codex_voice.conversations). A queued reading waits while there is one (voice.py)."""
+    from .codex_voice import conversations as going_on
+    return going_on()

@@ -23,7 +23,11 @@ Typed by the detached typist (typist.py) after the hook returns, never with --fo
 something refuses the keys and keeps your text. Typed into the Codex pane the prompt came from, the blocked prompt the
 host put back is emptied first. Outside cmux nothing is typed.
 """
+import json
+import os
+from pathlib import Path
 import re
+import time
 
 from . import go, typist
 
@@ -189,3 +193,58 @@ def on_prompt(store, payload, host, environ=None, run=None, speak=None, spawn=No
         name, state, ('typing "%s" there' % command) if command else 'nothing to type', line),
         'codex_voice': {'pane': pane['terminal']['id'], 'state': state, 'want': want['want'], 'command': command,
                         'typed': typed}}
+
+
+# A voice conversation has no end (the user, 2026-12-21: "코덱스와 그 챗GPT 쪽에서는 보이스가 실시간 리스닝을 하면서 그냥
+# 처리를 하기 때문에 끝점을 사실상 알 수 없는 구조잖아", "중간중간에 그냥 바로 저기 이 올빗에서 썸머리를 보낸단 말이지. 이거가
+# 서로가 꼬여 있는 형태"): its turns end at every pause, and its own voice says each answer. What Codex writes for one,
+# read on 2026-12-21 from the ChatGPT desktop app's Codex 159 (originator "Codex Desktop", a conversation of 7 turns): a
+# "realtime_item" line whose payload type is realtime_session_started where it begins and realtime_session_closed where
+# it ends, what was said between as transcript_segment lines. One transcript can hold several, one after another.
+OPENED = 'realtime_session_started'
+CLOSED = 'realtime_session_closed'
+FRESH = 600     # seconds: an open one whose transcript has not been written for this long is over (the app quit)
+
+
+def conversing(path):
+    """Whether the Codex transcript at path holds a voice conversation that is open: the last of its realtime session
+    lines is a start. False when it cannot be read."""
+    state = False
+    try:
+        with open(path, encoding='utf-8', errors='replace') as handle:
+            for line in handle:
+                if OPENED not in line and CLOSED not in line:
+                    continue
+                try:
+                    item = json.loads(line)
+                except ValueError:
+                    continue
+                payload = item.get('payload') if isinstance(item, dict) else None
+                kind = payload.get('type') if isinstance(payload, dict) else None
+                if item.get('type') == 'realtime_item' and kind in (OPENED, CLOSED):
+                    state = kind == OPENED
+    except (OSError, TypeError, ValueError):
+        return False
+    return state
+
+
+def sessions(environ=None):
+    """Where Codex writes its transcripts: CODEX_HOME/sessions/YYYY/MM/DD/rollout-*.jsonl (~/.codex by default)."""
+    env = os.environ if environ is None else environ
+    return Path(env.get('CODEX_HOME') or '~/.codex').expanduser() / 'sessions'
+
+
+def conversations(environ=None, now=None, fresh=FRESH):
+    """The Codex transcripts (its CLI's /voice, the ChatGPT or Codex desktop app's) with a voice conversation going on
+    now: open (conversing) and written within fresh seconds. Only the transcripts written lately are read."""
+    now = time.time() if now is None else now
+    found = []
+    for path in sessions(environ).glob('*/*/*/rollout-*.jsonl'):
+        try:
+            if now - path.stat().st_mtime > fresh:
+                continue
+        except OSError:
+            continue
+        if conversing(path):
+            found.append(str(path))
+    return sorted(found)

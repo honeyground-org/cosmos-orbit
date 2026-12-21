@@ -21,6 +21,10 @@ the file), and a project's or a policy's voice setting that overrides it is said
     title too when its workspace has several, "옆 칸의 …" for another pane of the workspace you are in) — the name to
     say to move there (go.py);
   - one voice at a time: speakers queue on one lock, so sessions that finish together are heard one after another;
+  - a voice conversation (Codex's /voice, the ChatGPT or Codex desktop app's) has no end: its turns end at every pause
+    and its own voice says each answer (the user, 2026-12-21: "끝점을 사실상 알 수 없는 구조잖아"), so a Codex turn that ends
+    inside one says nothing, and any other reading waits while one goes on, dropped if it has not ended in
+    WAIT_FOR_MIC (codex_voice.conversations: what Codex writes where one opens and closes);
   - new input in a session stops what that session was reading, and "cosmos-orbit voice stop" stops everything.
 Spoken only from the host's own hook process (cli.py "hook"), never from attach.handle called in-process, so a test
 run says nothing. A "claude -p" run and a "codex exec" run say nothing: nobody is listening. A session's scope
@@ -68,6 +72,7 @@ ENGINES = ('say', 'espeak-ng', 'espeak')
 LEAD_MS = 700                   # a quiet Bluetooth earphone wakes in about this long; the words start after it
 WAIT_FOR_MIC = 60               # seconds a queued reading waits for a microphone someone opened to close
 POLL = 0.2                      # how often a reading looks at the earphone and the microphone
+CONVERSATION_POLL = 1.0         # how often a queued reading looks for a voice conversation going on (reads transcripts)
 
 
 def mode_value(value):
@@ -283,6 +288,15 @@ def _exec_run(host, payload, env):
     return False
 
 
+def _conversing(host, payload):
+    """A Codex turn that ended inside a voice conversation (its CLI's /voice, the ChatGPT or Codex desktop app's): the
+    conversation's own voice is saying the answer, and the turn's end is only a pause, not the work done."""
+    if host != 'codex':
+        return False
+    from .codex_voice import conversing
+    return conversing(payload.get('transcript_path'))
+
+
 def utterance(store, payload, host, environ=None, run=None):
     """What a finished turn says, or None: {'session', 'text', 'engine', 'korean', 'voice'}."""
     env = os.environ if environ is None else environ
@@ -291,7 +305,7 @@ def utterance(store, payload, host, environ=None, run=None):
     if settings['mode'] != 'on':
         return None
     tts = _tts(store)
-    if not (settings['engine'] or tts) or _exec_run(host, payload, env):
+    if not (settings['engine'] or tts) or _exec_run(host, payload, env) or _conversing(host, payload):
         return None
     said = str(payload.get('last_assistant_message') or '').strip()
     if not said:
@@ -483,6 +497,20 @@ def _wait_for_mic(probe, before, mine, wait=WAIT_FOR_MIC):
     return True
 
 
+def _wait_for_conversation(probe, mine, wait=None):
+    """While a voice conversation goes on, a queued reading waits, so it is not said over it. False: stopped
+    meanwhile, or the conversation went on past WAIT_FOR_MIC. A probe that cannot tell (no conversations) waits not."""
+    going_on = getattr(probe, 'conversations', None)
+    if going_on is None:
+        return True
+    deadline = time.time() + (WAIT_FOR_MIC if wait is None else wait)
+    while going_on():
+        if not mine.exists() or time.time() >= deadline:
+            return False
+        time.sleep(CONVERSATION_POLL)
+    return True
+
+
 def play(argv, text, probe=audio, route=None, before=None, seconds=None):
     """Run the engine on the text and watch it: 'done', or why it was stopped ('earphone gone', 'microphone opened',
     'stuck')."""
@@ -575,6 +603,9 @@ def _speak(request, probe=audio):
             fcntl.flock(lock, fcntl.LOCK_EX)            # one voice at a time: the others wait here, in order
             if not mine.exists():
                 return                                  # stopped while it waited
+            if not _wait_for_conversation(probe, mine):
+                _note('not read: a voice conversation (Codex, ChatGPT) went on, or it was stopped')
+                return
             before = request.get('listening')
             if not _wait_for_mic(probe, before, mine):
                 _note('not read: the microphone stayed open (someone talking) or it was stopped')
