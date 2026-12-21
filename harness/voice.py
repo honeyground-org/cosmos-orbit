@@ -23,8 +23,9 @@ the file), and a project's or a policy's voice setting that overrides it is said
   - one voice at a time: speakers queue on one lock, so sessions that finish together are heard one after another;
   - a voice conversation (Codex's /voice, the ChatGPT or Codex desktop app's) has no end: its turns end at every pause
     and its own voice says each answer (the user, 2026-12-21: "끝점을 사실상 알 수 없는 구조잖아"), so a Codex turn that ends
-    inside one says nothing, and any other reading waits while one goes on, dropped if it has not ended in
-    WAIT_FOR_MIC (codex_voice.conversations: what Codex writes where one opens and closes);
+    inside one says nothing, and any other reading waits until it ends and is heard then, however long it runs (the
+    user: "대화가 끝날 때까지 기다리는 게 좋을 것 같아"); it ends when it closes or its transcript goes quiet for
+    codex_voice.FRESH (codex_voice.conversations: what Codex writes where one opens and closes);
   - new input in a session stops what that session was reading, and "cosmos-orbit voice stop" stops everything.
 Spoken only from the host's own hook process (cli.py "hook"), never from attach.handle called in-process, so a test
 run says nothing. A "claude -p" run and a "codex exec" run say nothing: nobody is listening. A session's scope
@@ -497,15 +498,17 @@ def _wait_for_mic(probe, before, mine, wait=WAIT_FOR_MIC):
     return True
 
 
-def _wait_for_conversation(probe, mine, wait=None):
-    """While a voice conversation goes on, a queued reading waits, so it is not said over it. False: stopped
-    meanwhile, or the conversation went on past WAIT_FOR_MIC. A probe that cannot tell (no conversations) waits not."""
+def _wait_for_conversation(probe, mine):
+    """While a voice conversation goes on, a queued reading waits until it ends, so it is not said over it and is heard
+    after it (the user, 2026-12-21: "대화가 끝날 때까지 기다리는 게 좋을 것 같아. … 서로 이렇게 말을 주고받는 형태가 많기
+    때문에"). No time limit of its own: a conversation that quit without closing is over once its transcript goes
+    quiet (codex_voice.FRESH). False: stopped meanwhile (new input in its session, voice stop). A probe that cannot
+    tell (no conversations) does not wait."""
     going_on = getattr(probe, 'conversations', None)
     if going_on is None:
         return True
-    deadline = time.time() + (WAIT_FOR_MIC if wait is None else wait)
     while going_on():
-        if not mine.exists() or time.time() >= deadline:
+        if not mine.exists():
             return False
         time.sleep(CONVERSATION_POLL)
     return True
@@ -604,7 +607,7 @@ def _speak(request, probe=audio):
             if not mine.exists():
                 return                                  # stopped while it waited
             if not _wait_for_conversation(probe, mine):
-                _note('not read: a voice conversation (Codex, ChatGPT) went on, or it was stopped')
+                _note('not read: stopped while it waited for a voice conversation (Codex, ChatGPT) to end')
                 return
             before = request.get('listening')
             if not _wait_for_mic(probe, before, mine):

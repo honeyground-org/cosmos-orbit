@@ -1311,7 +1311,7 @@ fake speech engine and a fake earphone and microphone, with controls, then the r
 A voice conversation has no end: in Codex's `/voice` or the ChatGPT / Codex desktop app's conversation mode a turn ends
 at every pause and the conversation's own voice says each answer. So a Codex turn that ends inside an open conversation
 says nothing, and any other reading (a Claude Code session finishing meanwhile) waits while one goes on and is read
-once it closes, or dropped if it goes on past a minute. Orbit reads this from what Codex writes into its transcripts
+once it ends, however long it runs. Orbit reads this from what Codex writes into its transcripts
 under `~/.codex/sessions` (`realtime_session_started` … `realtime_session_closed`; one not written to for ten minutes
 is taken as over); checked by `tests/verify_voice_conversation.py`.
 
