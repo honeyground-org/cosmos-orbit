@@ -16,9 +16,9 @@ The user, 2026-12-21: "챗GPT 쪽 계열에서는 라이브 대화를 계속 실
    session, a Claude Code session — each heard
 ④ through the real Stop hook and the real detached speaker: a Claude Code session that finishes while a conversation
    goes on is not read over it and is read once it closes; control: with none going on it is read at once
-⑤ the speaker in-process (a fake probe that can tell): a conversation that goes on past WAIT_FOR_MIC drops the
-   reading and says why; stopped while it waits, it leaves at once; controls: a conversation that closes is read
-   after it, none going on and a probe that cannot tell read at once
+⑤ the speaker in-process (a fake probe that can tell): a reading waits a conversation out however long it runs, past
+   WAIT_FOR_MIC too, and is read after it (the user, 2026-12-21: "대화가 끝날 때까지 기다리는 게 좋을 것 같아"); stopped
+   while it waits, it leaves at once and says why; controls: none going on and a probe that cannot tell read at once
 """
 import contextlib
 import io
@@ -264,15 +264,14 @@ def read_with(probe, stop_after=None):
 rows, note, took, began = read_with(Probe([(0, True), (1.5, False)]))
 check('⑤ a queued reading waits while a conversation goes on and starts after it closes',
       [r['event'] for r in rows] == ['start', 'end'] and rows[0]['t'] - began >= 1.4, (rows, note, took))
-voice.WAIT_FOR_MIC, saved = 2, voice.WAIT_FOR_MIC
-rows, note, took, _ = read_with(Probe([(0, True)]))
-check('⑤ a conversation that goes on past WAIT_FOR_MIC: not read, and the note says why',
-      rows == [] and 'voice conversation' in note and 1.9 <= took < 4.5, (rows, note, took))
-voice.WAIT_FOR_MIC = 60
-rows, note, took, _ = read_with(Probe([(0, True)]), stop_after=1.0)
-check('⑤ stopped while it waits (new input, voice stop): it leaves, nothing read', rows == [] and took < 3.5,
-      (rows, note, took))
+voice.WAIT_FOR_MIC, saved = 1, voice.WAIT_FOR_MIC
+rows, note, took, began = read_with(Probe([(0, True), (3.0, False)]))
+check('⑤ a conversation longer than WAIT_FOR_MIC is waited out: read after it ends, not dropped',
+      [r['event'] for r in rows] == ['start', 'end'] and rows[0]['t'] - began >= 2.9, (rows, note, took))
 voice.WAIT_FOR_MIC = saved
+rows, note, took, _ = read_with(Probe([(0, True)]), stop_after=1.0)
+check('⑤ stopped while it waits (new input, voice stop): it leaves at once, nothing read, and the note says why',
+      rows == [] and 'voice conversation' in note and took < 3.5, (rows, note, took))
 rows, note, took, began = read_with(Probe())
 check('⑤ control: none going on: read at once', [r['event'] for r in rows] == ['start', 'end']
       and rows[0]['t'] - began < 1.0 and not note, (rows, note, took))
