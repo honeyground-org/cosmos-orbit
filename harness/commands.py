@@ -46,6 +46,12 @@ GROUPS = [
          'under half the memory, no idle session is woken (machine_busy). Built in on; ORBIT_MACHINE=off as a command '
          'prefix runs one anyway. Without a value: what is measured now, the sizes learned, what runs, recent grants '
          'and refusals.'),
+        ('cosmos-orbit machine free   ·   cosmos-orbit machine free ID [ID …]',
+         'Give memory back. Without an ID: who holds the memory now (each coding session with everything it started, '
+         'automated browsers, Docker, each application) and what can be stopped, with its size and why: an MCP server '
+         'or automated browser whose starter is gone, dev servers, containers, Docker itself. With IDs from that list: '
+         'stops those, nothing else; Orbit never stops anything by itself. Each round of the dashboard also records who holds '
+         'the memory (shown by cosmos-orbit machine after a restart as before_restart) and tells you once when it runs out.'),
         ('cosmos-orbit wake --session ID [--surface PANE] [--from NAME] [--when-busy wait|skip] [--check]',
          'A sender calls this right after delivering a message: the receiving session is woken when its input line is empty. Your own typing is never erased.'),
         ('cosmos-orbit account   ·   cosmos-orbit account add [--email ADDRESS]   ·   account import [--teamclaude [PATH]]   ·   account switch N   ·   account status [N] [--refresh]',
