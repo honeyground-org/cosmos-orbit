@@ -265,9 +265,14 @@ def run_forever(home, interval=INTERVAL, sleep=time.sleep, rounds=None):
                             outcome.startswith(('told_', 'error', 'idle_closed', 'no_session_told')):
                         print('%s patrol %s %s %s' % (time.strftime('%Y-%m-%d %H:%M:%S'), task_id, session or '-', outcome),
                               file=sys.stderr, flush=True)
-                try:                                     # what each heavy command takes here (machine.py)
-                    from . import machine
-                    machine.sample(store)
+                try:                                     # what each heavy command takes here (machine.py), and
+                    from . import holders, machine       # who holds the memory: kept, and told when it runs out
+                    rows = machine.processes()
+                    machine.sample(store, {'processes': rows})
+                    told = holders.look(store, rows)
+                    if told:
+                        print('%s patrol memory told: %s' % (time.strftime('%Y-%m-%d %H:%M:%S'), told),
+                              file=sys.stderr, flush=True)
                 except Exception as error:  # noqa: BLE001 - a measurement never ends the round
                     print('patrol machine sample failed: %r' % (error,), file=sys.stderr, flush=True)
         except RuntimeError:

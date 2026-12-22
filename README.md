@@ -1041,7 +1041,19 @@ other work; the way round is for the user to choose. Where nothing can be measur
 The same measure holds back the wake-ups: while the kernel reports pressure or the disk is under half the memory, the
 supervisor and the round type nothing into an idle session (`machine_busy`) and look again later.
 
+**Who holds the memory.** The gate looks when a heavy command starts; what is already there it cannot refuse. On
+2026-12-22 the same Mac stopped answering again: the gate had refused three commands in its last seven minutes, but a
+container VM, the browsers and every session's MCP servers were counted by nobody, nobody was told, and no record was left.
+So each round of the dashboard now adds up every process under its holder (the coding session it descends from, the
+automated browser, Docker, its application) and keeps the largest for a week: every round under pressure, every 5 minutes
+otherwise. When the kernel reports critical pressure, or warn with less than a fifth of the memory left, you are told once
+who holds it. `machine free` lists what can be stopped, with its size and why, and stops only the IDs you name; Orbit never
+stops anything by itself. Sizes are what the kernel charges a process, compressed pages included: the resident size `ps`
+reports reads low exactly when memory is short (a model service of 1.9 GB showed 58 MB).
+
 ```sh
+cosmos-orbit machine free       # who holds the memory, and what can be stopped to give some back
+cosmos-orbit machine free ID …  # stop the ones named
 cosmos-orbit machine            # memory, pressure and disk now, what runs, the sizes learned, recent grants and refusals
 cosmos-orbit machine off|on     # the switch (built in: on), <home>/settings.json section "machine"
 ORBIT_MACHINE=off npm run build # one command anyway

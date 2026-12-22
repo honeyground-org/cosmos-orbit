@@ -12,10 +12,12 @@ Measured at the call, with no number about one machine written down:
 - memory the system can still give: macOS kern.memorystatus_level (the percentage the kernel's memory killer reads)
   of hw.memsize; Linux MemAvailable. Pressure: macOS kern.memorystatus_vm_pressure_level (1 normal, 2 warn, 4 critical).
 - free disk on the volume of Orbit's home (on macOS the same APFS container holds the swap files).
-- what a command of this kind took here: the largest resident size of a running one's process tree, sampled at every
+- what a command of this kind took here: the largest size of a running one's process tree, sampled at every
   heavy call and on each patrol round, forgotten after KEEP_DAYS. A kind not yet measured counts UNMEASURED_SHARE of
-  the memory.
-- the heavy commands running now (one ps): each tree's resident size and start; and the places granted in the last
+  the memory. A process's size is what the kernel charges it, compressed pages included (footprints): the resident
+  size ps reports leaves those out, so under pressure, when it matters, it reads low (measured 2026-12-22: a model
+  service of 1.9 GB showed 58 MB).
+- the heavy commands running now (one ps): each tree's size and start; and the places granted in the last
   RESERVE_SECONDS: a granted command seen running holds what it has not grown into yet, one not seen holds its whole
   size for START_SECONDS and then nothing (it ended: measured 2026-11-30, four one-second commands held 12 GB for two
   minutes and refused a fifth with nothing running).
@@ -39,6 +41,7 @@ A process is recognised by its command line as ps shows it: the shell line itsel
 Switch: settings.json "machine": {"gate": "off"} (`cosmos-orbit machine off`), or one command run with the prefix
 ORBIT_MACHINE=off. Claude Code and Codex alike: both report their shell calls to the PreToolUse hook as Bash.
 """
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -61,7 +64,7 @@ KEEP_DAYS = 30             # a measured size older than this is measured again
 KEEP_ROWS_DAYS = 7         # grants and refusals kept for `cosmos-orbit machine`
 PS_TIMEOUT = 2
 SHOWN = 5                  # running heavy commands named in a refusal
-LINE_CHARS = 600
+LINE_CHARS = 800
 GB = 1024 ** 3
 BYPASS = re.compile(r'(?:^|[\s;&|(])' + ENV + r'=(?:off|0|no|false)\b')
 PRESSURE = {1: 'normal', 2: 'warn', 4: 'critical'}
@@ -80,12 +83,25 @@ _BUILDS = (
     ('go build', r'go\s+(?:build|vet)(?:\s|$)'),
     ('docker build|compose up', r'docker\s+(?:buildx\s+)?build(?:\s|$)|docker\s+compose\s+(?:\S+\s+)*?(?:build|up)(?:\s|$)'),
 )
+# Dev servers: heavy to start, then they stay. Nothing waits for one to end, so only another dev server counts them as
+# running beside it; what they hold is already gone from the memory measured. Measured 2026-12-22 (macOS, 24 GB): one
+# `next dev --webpack` reached 12.2 GB in 75 s: Next gives its server half the memory (next-dev.js, max-old-space-size)
+# unless NODE_OPTIONS says otherwise.
+_NODE = r'(?:(?:node|bun)\s+(?:-\S+\s+)*(?:\S*/)?)?'
+_SERVERS = (
+    ('next dev', _NODE + r'next\s+dev(?=\s|$)'),
+    ('npm|pnpm|yarn|bun dev', r'(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?dev(?::\S+)?(?=\s|$)'),
+    ('vite|webpack|nuxt|astro|expo dev server', _NODE + r'(?:vite(?:\s+dev|\s+serve)?(?=\s+-|\s*$)|webpack\s+serve|webpack-dev-server|'
+     r'(?:nuxt|astro)\s+dev|expo\s+start)(?=\s|$)'),
+)
+STANDING = frozenset(name for name, _ in _SERVERS)
+HEAP = 'NODE_OPTIONS=--max-old-space-size='
 _COMPILED = None
 
 
 def _patterns():
     from .offload import _CMD, SUITE_RES
-    return SUITE_RES + tuple((name, re.compile(_CMD + pattern)) for name, pattern in _BUILDS)
+    return SUITE_RES + tuple((name, re.compile(_CMD + pattern)) for name, pattern in _BUILDS + _SERVERS)
 
 
 def kind_of(command):
@@ -186,8 +202,46 @@ def _elapsed(text):
     return seconds + int(days or 0) * 86400
 
 
+class _Usage(ctypes.Structure):
+    """struct rusage_info_v4 (<sys/resource.h>), read by proc_pid_rusage."""
+    _fields_ = [('uuid', ctypes.c_uint8 * 16)] + [(name, ctypes.c_uint64) for name in (
+        'user', 'system', 'pkg_idle_wkups', 'interrupt_wkups', 'pageins', 'wired', 'resident', 'phys_footprint',
+        'start', 'exit', 'child_user', 'child_system', 'child_pkg_idle_wkups', 'child_interrupt_wkups',
+        'child_pageins', 'child_elapsed', 'diskio_read', 'diskio_written',
+        'qos_default', 'qos_maintenance', 'qos_background', 'qos_utility', 'qos_legacy', 'qos_user_initiated',
+        'qos_user_interactive', 'billed_system', 'serviced_system', 'logical_writes', 'lifetime_max_phys_footprint',
+        'instructions', 'cycles', 'billed_energy', 'serviced_energy', 'interval_max_phys_footprint', 'runnable')]
+
+
+def footprints(pids, peak=False):
+    """{pid: bytes} the kernel charges to each process, compressed or swapped pages included; a process that cannot be
+    asked (another user's) is left out. macOS: phys_footprint, what the kernel's memory killer counts. Linux: VmRSS
+    and VmSwap. peak: the most each one ever held (Linux: VmHWM, resident only)."""
+    sizes = {}
+    if sys.platform == 'darwin':
+        try:
+            ask = ctypes.CDLL('/usr/lib/libproc.dylib').proc_pid_rusage
+        except (OSError, AttributeError):
+            return sizes
+        for pid in pids:
+            usage = _Usage()
+            if ask(pid, 4, ctypes.byref(usage)) == 0:
+                sizes[pid] = usage.lifetime_max_phys_footprint if peak else usage.phys_footprint
+        return sizes
+    for pid in pids:
+        try:
+            text = Path('/proc/%d/status' % pid).read_text()
+        except (OSError, ValueError):
+            continue
+        found = re.findall(r'^Vm(?:%s):\s+(\d+) kB' % ('HWM' if peak else 'RSS|Swap'), text, re.M)
+        if found:
+            sizes[pid] = sum(map(int, found)) * 1024
+    return sizes
+
+
 def processes(now=None):
-    """[(pid, ppid, resident bytes, command line, started)] of every process (started: epoch seconds), or None."""
+    """[(pid, ppid, bytes, command line, started)] of every process (bytes: footprints, or the resident size where that
+    cannot be asked; started: epoch seconds), or None."""
     now = time.time() if now is None else now
     try:
         result = subprocess.run(['ps', '-axww', '-o', 'pid=,ppid=,rss=,etime=,args='], capture_output=True, text=True,
@@ -204,7 +258,8 @@ def processes(now=None):
         elapsed = _elapsed(parts[3])
         rows.append((int(parts[0]), int(parts[1]), int(parts[2]) * 1024, parts[4] if len(parts) > 4 else '',
                      now - elapsed if elapsed is not None else None))
-    return rows
+    sizes = footprints([row[0] for row in rows])
+    return [row[:2] + (sizes.get(row[0], row[2]),) + row[3:] for row in rows]
 
 
 def running(rows, own=None):
@@ -243,7 +298,7 @@ def running(rows, own=None):
             total += size.get(current, 0)
             stack.extend(children.get(current, ()))
         jobs.append({'kind': kind, 'pid': pid, 'bytes': total, 'command': commands.get(pid, '')[:160],
-                     'started': started.get(pid)})
+                     'started': started.get(pid), 'pids': sorted(seen)})
     jobs.sort(key=lambda j: j['bytes'], reverse=True)
     return jobs
 
@@ -257,14 +312,16 @@ def _ensure(db):
                'at REAL NOT NULL, session TEXT, state TEXT NOT NULL, why TEXT)')
 
 
-def learn(store, jobs, now=None):
-    """Keep each kind's largest tree size seen within KEEP_DAYS."""
+def learn(store, jobs, now=None, peaks=None):
+    """Keep each kind's largest size seen within KEEP_DAYS: its tree now, or the most one process of it ever held (a
+    look every minute misses a peak of seconds: a dev server read 9.0 GB, its kernel record 12.2)."""
     now = time.time() if now is None else now
     if not jobs:
         return
     biggest = {}
     for job in jobs:
-        biggest[job['kind']] = max(biggest.get(job['kind'], 0), job['bytes'])
+        held = (peaks or footprints)(job.get('pids') or (), True)
+        biggest[job['kind']] = max([biggest.get(job['kind'], 0), job['bytes']] + list(held.values()))
     with store.db:
         _ensure(store.db)
         for kind, size in biggest.items():
@@ -365,7 +422,8 @@ def verdict(store, kind, measured, jobs, now=None, call=None, session=None):
         grants = store.db.execute("SELECT kind, bytes, at FROM machine_grants WHERE state='granted' AND at>=? "
                                   "ORDER BY at", (now - RESERVE_SECONDS,)).fetchall()
         reserved = held(grants, jobs, now)
-        alone = not jobs and not reserved
+        beside = [j for j in jobs if j['kind'] not in STANDING or kind in STANDING]   # what this one would run beside
+        alone = not beside and not reserved
         room = available - reserved - floor
         why = None
         if measured['pressure'] == 'critical':
@@ -389,6 +447,7 @@ def verdict(store, kind, measured, jobs, now=None, call=None, session=None):
     except BaseException:
         store.db.rollback()
         raise
+    jobs = beside
     detail = {'kind': kind, 'need': wanted, 'need_from': how, 'available': available, 'reserved': reserved,
               'floor': floor, 'pressure': measured['pressure'], 'disk_free': measured.get('disk_free'),
               'running': [{k: j[k] for k in ('kind', 'pid', 'bytes')} for j in jobs[:SHOWN]], 'alone': alone}
@@ -411,16 +470,29 @@ def held(grants, jobs, now):
     return total
 
 
-def refusal_text(kind, why, jobs):
-    """The refusal the session reads. The way round it is the user's to choose, not the session's: a session that
+def refusal_text(kind, why, jobs, holding=None):
+    """The refusal the session reads. A dev server beside another does not end by waiting: use that one, or a smaller heap. The way round it is the user's to choose, not the session's: a session that
     prefixed it by itself would bring back the very night this guards against."""
+    if kind not in STANDING:
+        jobs = [j for j in jobs if j['kind'] not in STANDING]
     names = ', '.join('%s pid %d %s' % (j['kind'], j['pid'], _gb(j['bytes'])) for j in jobs[:SHOWN])
     more = ' and %d more' % (len(jobs) - SHOWN) if len(jobs) > SHOWN else ''
     text = ('Orbit: not started — this machine has no room for another %s now: %s. %s'
-            'Wait for one to finish (for example `sleep 60`, then run it again) or do other work meanwhile. Only if '
-            'the user tells you to run it anyway, prefix %s=off.' % (
-                kind, why, ('Running: %s%s. ' % (names, more)) if names else '', ENV))
+            '%s Only if the user tells you to run it anyway, prefix %s=off.' % (
+                kind, why, (('Running: %s%s. ' % (names, more)) if names else '')
+                + (('Holding the memory: %s; the user can free some: cosmos-orbit machine free. ' % holding) if holding else ''),
+                'Use the dev server already running, stop one you started, or start this one with a smaller heap.'
+                if kind in STANDING and jobs else
+                'Wait for one to finish (for example `sleep 60`, then run it again) or do other work meanwhile.', ENV))
     return text[:LINE_CHARS]
+
+
+def _holding(rows, measured):
+    """Who holds the memory, for a refusal under critical pressure: then waiting for a command is not what helps."""
+    if measured['pressure'] != 'critical' or not rows:
+        return None
+    from . import holders
+    return holders.line(holders.holders(rows))
 
 
 def gate(home, host, payload, environ=None, probe=None, now=None):
@@ -464,7 +536,7 @@ def gate(home, host, payload, environ=None, probe=None, now=None):
         except Exception:  # noqa: BLE001 - the record is never worth the answer
             pass
         return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
-                                       'permissionDecisionReason': refusal_text(kind, why, jobs)}}
+                                       'permissionDecisionReason': refusal_text(kind, why, jobs, _holding(rows, measured))}}
     finally:
         store.close()
 
@@ -514,6 +586,9 @@ def view(store, probe=None, now=None):
     _ensure(store.db)
     recent = [dict(r) for r in store.db.execute('SELECT * FROM machine_grants ORDER BY at DESC LIMIT 20')]
 
+    from . import holders
+    held = holders.holders(rows, holders._named(store)) if rows else []
+
     def shown(value):
         return _gb(value) if isinstance(value, int) and not isinstance(value, bool) else value
 
@@ -522,8 +597,10 @@ def view(store, probe=None, now=None):
         'measured': {k: shown(v) for k, v in measured.items()} if measured else None,
         'floor': _gb(int(measured['total'] * FLOOR_SHARE)) if measured else None,
         'disk_floor': _gb(int(measured['total'] * DISK_SHARE)) if measured else None,
+        'holding': ['%s %s' % (h['name'], _gb(h['bytes'])) for h in held[:holders.KEPT]],
+        'before_restart': holders.before_restart(store),
         'wakes_sessions': (not tight(store.home, {'snapshot': measured})) if measured else None,
-        'running': [dict(j, bytes=_gb(j['bytes']), started=time.strftime('%m-%d %H:%M:%S', time.localtime(j['started']))
+        'running': [dict({k: v for k, v in j.items() if k != 'pids'}, bytes=_gb(j['bytes']), started=time.strftime('%m-%d %H:%M:%S', time.localtime(j['started']))
                          if j.get('started') else None) for j in jobs],
         'sizes': {k: {'bytes': _gb(v['bytes']), 'samples': v['samples'],
                       'measured': time.strftime('%Y-%m-%d %H:%M', time.localtime(v['at']))}
