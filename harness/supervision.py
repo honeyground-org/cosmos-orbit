@@ -247,6 +247,12 @@ def _end_outside(store, task_id, session):
     store.preference(_ended_key(task_id, session), now())
 
 
+def stopped_at(store, task, session):
+    """When this session's last turn stopped, as the ledger knows it; None while one is open or none was seen."""
+    mark = (task['data'].get('supervision') or {}).get(session) or {}
+    return _stop_at(store, task['id'], session, mark) if session else None
+
+
 def begin_turn(store, task, session):
     """A prompt reached the session. True when a turn was already running: the user typed it while the session
     worked (the host delivers it into that turn), so nothing may treat it as a prompt at an idle input line."""

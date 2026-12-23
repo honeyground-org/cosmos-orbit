@@ -713,6 +713,19 @@ Code) or rollout (Codex) and hands the work over to a fresh session at a measure
      the fresh session after your `/clear`, into which Orbit then types the carry line itself once
      its input line is empty.
 
+     **Nor in a turn no hook announced (2026-12-23).** A teammate's message, and at times a background task's
+     notification, starts a turn in Claude Code without a prompt hook, so Orbit took the session for idle: seven
+     handoffs failed in two days, and one request reached its session 90 seconds late. Now the end of the transcript is
+     read when a prompt arrives, and a turn that began after the last stop counts as one: your message goes into it at
+     once and the handoff waits. A notification or a teammate's message that arrives while a handoff is under way
+     starts no turn in the old session; it goes along with your request (a long one is kept whole in the task's folder,
+     and its path travels). And `/clear` is not sent into a working session, by the mod or by the typist (a teammate's
+     message starts its turn past the mod as well): the attempt ends there and what it held goes back to that session, your
+     request in your own words: into the running turn, or, when Claude Code keeps it until the turn ends, into the
+     handoff that then starts. Without the mod, a held message that is not
+     yours comes with that session's next prompt instead. Replayed on the 109 handoffs of three weeks whose
+     prompt was held at an idle input: none is taken for a running turn.
+
      **Never over what you are writing (2026-12-23).** That day a helper's message reached an idle 332k session while
      the user was putting an answer together; Orbit handed off on it, and the answer was erased with the input. Now:
 

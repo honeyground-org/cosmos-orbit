@@ -166,6 +166,7 @@ def handoff_steps(host, presses=3, settle=1.5, adopt_wait=25.0, new_wait=40.0, d
 QUIET_SECONDS = 60       # a spoken turn is waited out this long before the carry line
 EMPTIED_SECONDS = 3      # the screen shows the input empty a moment after the last ctrl+u
 READS = 4                # an unreadable pane is read again before ctrl+u is given up
+IDLE_LOOKS = 8           # a turn seen before /clear is looked at again for two seconds: the blocked prompt's own is over
 SHOWN_LOOKS = 50         # a key is on the screen 5 to 12 ms after it was sent (2.1.355 in tmux); a slow pane is given
 SHOWN_GAP = 0.02         # this many looks, this far apart: one second
 AT_ONCE = 20             # ctrl+u in one write: 23 emptied 12 rows, 99 were taken for a paste and did nothing (2.1.355)
@@ -382,8 +383,12 @@ def _failed(terminal, code):
     return RuntimeError('typing failed (%s exit %s%s)' % (terminal['kind'], code, ': ' + said if said else ''))
 
 
+class Busy(RuntimeError):
+    """A turn runs in the pane: /clear typed now would wait behind it and run unannounced when it ends."""
+
+
 def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time.monotonic, deliver=None, screen=None,
-        find=None, claim=None, alive=alive, spoken=None):
+        find=None, claim=None, alive=alive, spoken=None, release=None):
     """Perform the steps; returns the argv list that ran. Stops at the first failure.
 
     An 'adopted' step waits until `adopted()` is true: the fresh session took the task over. Without it, or
@@ -392,7 +397,8 @@ def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time
     own typing. A 'clear' step empties the input of the prompt a hook just blocked (clear_steps). A text/key step
     may be {'text'|'key': value, 'force': True}; force is a cmux-only exception, never inherited by a later step.
     `spoken()`: whether Orbit itself listens to a spoken turn now (continuity.spoken_turn), whose words are about to be
-    typed into the pane the keyboard is in; no handoff begins then."""
+    typed into the pane the keyboard is in; no handoff begins then. `release()`: a turn began before anything was typed
+    and the user's request stands in the input; when Orbit lets go of it (True), Enter sends it into that turn."""
     runner = runner or _terminal_run
     done = []
 
@@ -402,7 +408,20 @@ def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time
         if code != 0:
             raise _failed(terminal, code)
 
-    watch_only, returned = False, None                    # `returned`: the request the input was seen to hold
+    def idle(look, shown=None):
+        """The screen, once no turn runs there: typed into one, /clear waits behind it and runs unannounced when it ends."""
+        from .wake import read_state
+        shown = look(terminal) if shown is None else shown
+        for _ in range(IDLE_LOOKS):
+            if read_state(shown) != 'busy':
+                return shown
+            sleep(0.25)
+            shown = look(terminal)
+        if read_state(shown) == 'busy':
+            raise Busy('a turn is running in this pane; /clear was not typed')
+        return shown
+
+    watch_only, returned, cleared = False, None, False    # `returned`: the request the input was seen to hold
     for kind, value in steps:
         if kind == 'wait':
             sleep(value)
@@ -433,6 +452,7 @@ def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time
                     raise RuntimeError('the user is still speaking to Orbit; the carry line was not typed')
                 continue
             if kind == 'emptied':
+                idle(look)
                 deadline = clock() + value
                 while not input_free(terminal, look) and clock() < deadline:
                     sleep(0.25)
@@ -447,6 +467,15 @@ def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time
                     break
                 sleep(0.3)
                 shown = look(terminal)
+            if not cleared:
+                try:
+                    shown = idle(look, shown)
+                except Busy:
+                    shown = look(terminal)
+                    if (value and release and not (spoken and spoken()) and not dictating(shown)
+                            and holds_only(input_text(shown), value) and release()):
+                        press(command(terminal, key='enter'))
+                    raise
             if dictating(shown):
                 raise RuntimeError('the user is speaking into this pane; nothing was typed')
             if value and not holds_only(input_text(shown), value):
@@ -529,6 +558,7 @@ def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time
             value = value[kind]
         else:
             force = False
+        cleared = cleared or value == '/clear'
         argv = command(terminal, text=value, force=force) if kind == 'text' else command(terminal, key=value, force=force)
         code = runner(argv)
         done.append(argv)
@@ -555,7 +585,7 @@ def spawn(terminal, steps, log_path, home=None, task=None, report=None):
 def _main(request):
     # A route switch from a session with no task types with neither (2026-11-17: `claim` was left unbound there, and
     # the detached typist died before /exit, so the pane never switched).
-    store = adopted = claim = None
+    store = adopted = claim = release = attempt = None
     report = request.get('report') or {}
     if request.get('home') and (request.get('task') or report):
         from .store import Store
@@ -572,6 +602,14 @@ def _main(request):
                 print('route switch outcome not recorded: ' + repr(failure)[:200], flush=True)
 
     if store is not None and request.get('task'):
+        state = store.get(request['task'])['data'].get('handoff_state') or {}
+        attempt = state.get('auto_at')
+
+        def release():
+            from .continuity import release_held
+            return bool(release_held(store, state.get('session'), 'a turn began before the /clear; the request went into it',
+                                     by='typist'))
+
         def adopted():
             # Taken over by the fresh session's own hook, or handed to the session that appeared in this pane.
             from .continuity import adopt_in_panel
@@ -593,7 +631,7 @@ def _main(request):
             return spoken_turn(request['home'])
 
         run(request['terminal'], [tuple(step) for step in request['steps']], adopted=adopted, claim=claim,
-            spoken=spoken if request.get('home') and request.get('task') else None)
+            spoken=spoken if request.get('home') and request.get('task') else None, release=release)
         outcome()
         return 0
     except Exception as error:  # the log, and for a route switch the session's next prompt
@@ -601,7 +639,7 @@ def _main(request):
         outcome(str(error))
         if store is not None and request.get('task'):
             from .continuity import auto_failed
-            auto_failed(store, request['task'], str(error))
+            auto_failed(store, request['task'], str(error), at=attempt)
         return 1
 
 
