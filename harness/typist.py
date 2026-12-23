@@ -52,8 +52,8 @@ KEYS = {'cmux': {'enter': ('key', 'enter'), 'ctrl+u': ('text', '\x15')},
         'tmux': {'enter': ('key', 'Enter'), 'ctrl+u': ('key', 'C-u')}}
 
 
-def command(terminal, text=None, key=None, force=False):
-    """argv that types `text` literally, or presses `key` ('enter' or 'ctrl+u').
+def command(terminal, text=None, key=None, force=False, times=1):
+    """argv that types `text` literally, or presses `key` ('enter' or 'ctrl+u'; ctrl+u `times` in one write).
 
     cmux refuses input while an agent prompt holds a draft. `force` is for the one known draft a hook has just
     blocked, never for ordinary typing: callers must opt in step by step. tmux needs no such flag.
@@ -64,10 +64,10 @@ def command(terminal, text=None, key=None, force=False):
     if key:
         how, name = KEYS[kind][key]
         if how == 'text':
-            text = name
+            text = name * times
         else:
             return ([cli, 'send-key-panel', '--panel', target] + (['--force'] if force else []) + [name]
-                    if kind == 'cmux' else [cli, 'send-keys', '-t', target, name])
+                    if kind == 'cmux' else [cli, 'send-keys', '-t', target] + [name] * times)
     return ([cli, 'send-panel', '--panel', target] + (['--force'] if force else []) + ['--', text]
             if kind == 'cmux' else [cli, 'send-keys', '-t', target, '-l', text])
 
@@ -136,8 +136,9 @@ def handoff_steps(host, presses=3, settle=1.5, adopt_wait=25.0, new_wait=40.0, d
     blocks it, or '' when nothing does (a helper's message, the supervisor). Anything else there is the user's, and
     the 'draft' step stops before a key is pressed (holds_only); again once ctrl+u emptied it, and before the carry
     line, as the fresh session's input is theirs too (the task is taken over by then, so their own message carries the
-    request on). 'quiet' waits a spoken turn out before the last line, as 'deliver' does in Codex: what is said lands
-    in a pane.
+    request on). The request is erased with the input read again before every write (erase_request), and
+    'typed' looks once more before each Enter: words that arrived beside the line are not sent with it. 'quiet' waits a
+    spoken turn out before the last line, as 'deliver' does in Codex: what is said lands in a pane.
 
     Codex (0.166, measured 2026-11-05 in tmux): the blocked prompt does not come back into the input, so nothing is
     emptied; /new in a Git repository first asks where the conversation runs (Enter keeps the current worktree);
@@ -153,16 +154,21 @@ def handoff_steps(host, presses=3, settle=1.5, adopt_wait=25.0, new_wait=40.0, d
     # own API, nothing typed; the typist waits `mod_grace` for it to take the handoff, then only watches the takeover.
     grace = [('mod_grace', mod_grace)] if mod_grace else []
     draft = [('draft', request)] if request is not None else []
+
+    def line(text):                                       # Enter only on this line alone, where the input is looked at
+        return [('text', text)] + ([('typed', text)] if request is not None else []) + [('key', 'enter')]
     return ([('wait', settle)] + grace + draft + clear_steps(presses)
-            + ([('emptied', EMPTIED_SECONDS)] if request else [])
-            + [('text', '/clear'), ('key', 'enter'),
-               ('adopted', adopt_wait)] + ([('quiet', QUIET_SECONDS), ('draft', '')] if request is not None else [])
-            + [('text', CARRY_LINE), ('key', 'enter')])
+            + ([('emptied', EMPTIED_SECONDS)] if request else []) + line('/clear')
+            + [('adopted', adopt_wait)] + ([('quiet', QUIET_SECONDS), ('draft', '')] if request is not None else [])
+            + line(CARRY_LINE))
 
 
 QUIET_SECONDS = 60       # a spoken turn is waited out this long before the carry line
 EMPTIED_SECONDS = 3      # the screen shows the input empty a moment after the last ctrl+u
 READS = 4                # an unreadable pane is read again before ctrl+u is given up
+SHOWN_LOOKS = 50         # a key is on the screen 5 to 12 ms after it was sent (2.1.355 in tmux); a slow pane is given
+SHOWN_GAP = 0.02         # this many looks, this far apart: one second
+AT_ONCE = 20             # ctrl+u in one write: 23 emptied 12 rows, 99 were taken for a paste and did nothing (2.1.355)
 
 
 BLOCKED = 'Blocked by hook'
@@ -171,6 +177,11 @@ NEW_REFUSED = re.compile(r"'/new' is disabled while a task is in progress")
 
 def _signature(text):
     return ' '.join((text or '').split())
+
+
+def _same(shown, text):
+    """The same text but for white space: a pane wraps its rows."""
+    return ''.join(shown.split()) == ''.join(text.split())
 
 
 def shows_block(screen, expect):
@@ -271,6 +282,72 @@ def carry_steps(settle=2.0, wait=60.0):
     return [('wait', settle), ('deliver', wait)]
 
 
+def erase_request(terminal, request, rounds, look, runner, done, sleep=time.sleep):
+    """ctrl+u until the request that came back is out of the input, reading the input again before every write: what the
+    user types meanwhile stands there and is left there. `rounds` is the most writes that may be needed.
+
+    A fixed count pressed unseen erased it: 'NEWDRAFT' typed after the first ctrl+u was gone with the second, and a
+    request of 32 pasted lines, one chip and one press, got 69 (independent review, 2026-12-23). One press takes the text
+    of the last row or the line break before it (measured again in 2.1.355), so the rows on the screen say how many are
+    needed, and what may stand there afterwards is known: rows that stood there before, cut at the end of a row. Anything
+    else is the user's, also when it reads like the start of the request.
+
+    The presses go in one write (AT_ONCE), not one by one: with a look before each, 12 rows took half a second and the
+    first character typed in it was lost in 7 of 12 live trials, since it fell between a look and its press. A write that
+    changes nothing within a second is tried once more with a single press, then given up, unless the last row looks
+    empty (a row of spaces). In cmux a write goes unforced first, and the input is read again before --force."""
+    from .wake import dictating, input_rows
+    before, at_once = None, AT_ONCE
+
+    def standing(pressed):
+        """The rows still to erase, [] when none are left. After a press, the screen is given time to show it."""
+        for _ in range(SHOWN_LOOKS):
+            shown = look(terminal)
+            rows = input_rows(shown)
+            if rows is not None and not (pressed and rows == before):
+                break
+            sleep(SHOWN_GAP)
+        if rows is None:
+            raise RuntimeError('the input is no longer seen in this pane; no further ctrl+u was pressed')
+        if dictating(shown):
+            raise RuntimeError('the user is speaking into this pane; no further ctrl+u was pressed')
+        if rows == ['']:
+            return []
+        if before is None:
+            known = holds_only(' '.join(rows), request)
+        else:
+            known = rows == before[:len(rows)] or (rows[-1] == '' and rows[:-1] == before[:len(rows) - 1])
+        if not known:
+            raise RuntimeError('the user is typing while the returned request is being erased; what stands in the input '
+                               'was left there and /clear was not typed')
+        return rows
+
+    def press(rows, force):
+        times = min(at_once, sum(1 for row in rows if row) + len(rows) - 1)
+        argv = command(terminal, key='ctrl+u', force=force, times=times)
+        done.append(argv)
+        return runner(argv)
+
+    for n in range(rounds):
+        rows = standing(pressed=n > 0)
+        if not rows:
+            return
+        if rows == before and rows[-1]:
+            if at_once == 1:
+                raise RuntimeError('ctrl+u did not change the input; /clear was not typed')
+            at_once = 1
+        before = rows
+        code = press(rows, force=False)
+        if code != 0 and terminal['kind'] == 'cmux':          # a draft stands there: the request, or more by now
+            sleep(SHOWN_GAP)                                  # what was typed until the refusal is on the screen then
+            rows = standing(pressed=False)
+            if not rows:
+                return
+            code = press(rows, force=True)
+        if code != 0:
+            raise _failed(terminal, code)
+
+
 def alive(pid):
     try:
         os.kill(pid, 0)
@@ -325,16 +402,29 @@ def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time
         if code != 0:
             raise _failed(terminal, code)
 
-    watch_only = False
+    watch_only, returned = False, None                    # `returned`: the request the input was seen to hold
     for kind, value in steps:
         if kind == 'wait':
             sleep(value)
             continue
-        if kind in ('draft', 'emptied', 'quiet'):
+        if kind in ('draft', 'emptied', 'quiet', 'typed') or (kind == 'clear' and returned):
             if watch_only:
                 continue
             from .wake import dictating, input_text
             look = screen or (lambda where: read_pane(where, where['target']))
+            if kind == 'clear':
+                erase_request(terminal, returned, value, look, runner, done, sleep=sleep)
+                continue
+            if kind == 'typed':
+                for _ in range(SHOWN_LOOKS):
+                    shown = look(terminal)
+                    held = input_text(shown)
+                    if not (shown or '').strip() or (held is not None and _same(held, value)):
+                        break
+                    sleep(SHOWN_GAP)
+                if (shown or '').strip() and (held is None or not _same(held or value, value)):
+                    raise RuntimeError('the user is typing in this pane; Enter was not pressed')
+                continue
             if kind == 'quiet':
                 deadline = clock() + value
                 while ((spoken and spoken()) or dictating(look(terminal))) and clock() < deadline:
@@ -364,6 +454,7 @@ def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time
                                    'the pane does not show it all); nothing was typed')
             if not value and not input_free(terminal, lambda where: shown):
                 raise RuntimeError('the user is typing in this pane; nothing was typed')
+            returned = value or None
             continue
         if kind == 'clear':
             if watch_only:
