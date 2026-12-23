@@ -126,8 +126,8 @@ def main():
             keys = []
             try:
                 typist.run(terminal, steps, runner=lambda argv: keys.append(argv) or 0, sleep=lambda s: None,
-                           adopted=lambda: True,        # once /clear is sent the input is empty again
-                           screen=lambda where: screen() if any(k[-1] == 'Enter' for k in keys) else shown)
+                           adopted=lambda: True,        # ctrl+u, or /clear, leaves the input empty
+                           screen=lambda where: screen() if any(k[-1] in ('Enter', 'enter', 'C-u', 'ctrl+u') for k in keys) else shown)
                 return keys, None
             except RuntimeError as error:
                 return keys, str(error)
@@ -144,9 +144,32 @@ def main():
         for shown in (ask + ' and the totals', 'and the totals\n  ' + ask):
             keys, error = play(mine, screen(shown))
             check('more was typed beside the returned request: no key is pressed', not keys and 'typing' in (error or ''), (keys[:3], error))
-        for shown in ('Add CSV export for\n  the report', '[Pasted text #1 +31 lines]', 'CSV export for'):
-            keys, error = play(mine, screen(shown))
-            check('the returned request alone, wrapped, as a chip or in part, is erased (control)', not error and len(keys) > 4, error)
+        keys, error = play(mine, screen('Add CSV export for\n  the report'))
+        check('the returned request alone, on wrapped rows, is erased (control)', not error and len(keys) > 4, error)
+        keys, error = play(mine, 'export for the\n  report\n' + RULE + '\n  manual mode on\n')
+        check('its top has scrolled out of the pane: what stands above is not seen, no key is pressed', not keys and error, (keys[:3], error))
+        keys, error = play(mine, '')
+        check('the pane cannot be read: no ctrl+u either', not keys and error, (keys[:3], error))
+        lines = '\n'.join('line %d' % i for i in range(32))
+        marked = '<pasted_content id="1f2e">\n%s\n</pasted_content id="1f2e">' % lines
+        for name, sent in (('marked (2.1.355)', 'Read this ' + marked), ('unmarked', 'Read this ' + lines)):
+            pasted = (typist.handoff_steps('claude', 4, request=sent) if FREE else typist.handoff_steps('claude', 4))
+            keys, error = play(pasted, screen('Read this [Pasted text #1 +31 lines]'))
+            check('a paste that came back as its chip is erased, %s (control)' % name, not error and len(keys) > 4, error)
+            for shown in ('Read this [Pasted text #1 +31 lines] my new draft', 'my new draft Read this [Pasted text #1 +31 lines]',
+                          'Read this [Pasted text #1 +31 lines] [Pasted text #2 +4 lines]', '[Pasted text #2 +4 lines]',
+                          '[Pasted text #1 +31 lines] my new draft'):
+                keys, error = play(pasted, screen(shown))
+                check('%s, %s: no key is pressed' % (shown, name), not keys and error, (keys[:3], error))
+        keys, error = play(mine, screen('[Pasted text #1 +31 lines] my new draft'))
+        check('a chip beside a draft after a plain request: no key is pressed', not keys and error, (keys[:3], error))
+        keys = []
+        try:                                             # they type while ctrl+u is being pressed
+            typist.run(TMUX, mine, runner=lambda argv: keys.append(argv) or 0, sleep=lambda s: None, adopted=lambda: True,
+                       clock=iter(range(0, 10 ** 6)).__next__, screen=lambda where: screen('and also') if keys else screen(ask))
+        except RuntimeError:
+            pass
+        check('words typed while the request is being erased: /clear is not typed onto them', '/clear' not in [k[-1] for k in keys], keys[-3:])
         if FREE:
             check('a busy screen shows its draft too; an empty box, its example and an unreadable pane are free',
                   not typist.input_free(TMUX, lambda w: screen('mine') + 'esc to interrupt') and typist.input_free(TMUX, lambda w: screen())

@@ -723,8 +723,9 @@ Code) or rollout (Codex) and hands the work over to a fresh session at a measure
      - *While you speak.* Nothing starts, your own request included (`handoff_deferred`, "the user is dictating"): a
        request a hook blocks comes back into the input, and that ends Claude Code's dictation, so the words after it
        would be lost. Known from the microphone running for this session's process, from the voice signs the pane
-       shows (the input is still empty for a second or two after you begin), and from Orbit's own `listen` when it
-       takes one turn; a conversation left open (`continuous`, `pinned`) holds nothing back.
+       shows (the input is still empty for a second or two after you begin), and from Orbit's own `listen` while it
+       records one turn and writes it down; a conversation left open (`continuous`, `pinned`) holds nothing back.
+       The supervisor and the typist ask the same, in Codex too, since what Orbit hears is typed where the keyboard is.
      - *Words you leave alone.* After two minutes without a change in the input, the handoff that waits goes ahead
        and your draft goes along: `/clear` leaves the input as it is, so the draft stands in the fresh session's
        input, unsent, while the work continues there. Only when everything else is ready too: the turn is over, the
@@ -739,9 +740,10 @@ Code) or rollout (Codex) and hands the work over to a fresh session at a measure
      `--typing`, `--speaking` or `--still`) only when it holds a draft or a returned request; without the mod, Orbit
      reads the pane. The typist presses no ctrl+u after a message you did not send, and looks at the pane once more
      before each of its two lines: when it sees your words or your voice there, it presses nothing, the attempt counts
-     as failed, and the message goes with the next one. Measured in Claude Code 2.1.355. What it cannot tell: a
-     character typed in the instant between the mod's reading and its taking your returned request out; and, without
-     the mod, words typed beside a returned request that the input shows only in part or as a pasted chip.
+     as failed, and the message goes with the next one. After your own request it presses ctrl+u only when the input is
+     seen to hold that request and nothing else (a paste is compared as its chip); a request taller than the pane, or a
+     pane it cannot read, is left alone. Measured in Claude Code 2.1.355. What it cannot tell: a character typed in the
+     instant between a reading and the keys that follow it.
 
      **A failed attempt is tried again (2026-11-24).** One automatic `/clear` that did not take effect used to
      leave the session asking you for `/clear` at every stop, until it had grown to 778k (point 300k). Now Orbit

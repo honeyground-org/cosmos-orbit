@@ -164,6 +164,53 @@ def main():
             marker.write_text('continuous')
             check('a conversation left open does not hold every handoff (control)', continuity.dictating(store, TMUX) is None)
             marker.unlink()
+        words = folder / ('listen.%d.words' % os.getpid())
+        for how in ('hold', 'listen', 'walkie'):
+            for file, name in ((marker, 'records'), (words, 'writes the words down')):
+                file.write_text(how)
+                count = len(typed)
+                check('Orbit %s (%s), the input is empty: the supervisor starts nothing' % (name, how),
+                      tick(tid_s, 's1') == 'dictating' and len(typed) == count and state_of(store, tid_s).get('state') == 'told',
+                      state_of(store, tid_s))
+                file.unlink()
+        marker.write_text('hold')
+        seen = {}
+        real_run = typist.run
+
+        def spoken_run(terminal, steps, **given):
+            seen['spoken'] = given.get('spoken')
+            return play_with(steps, given.get('spoken'))
+
+        def play_with(plan, spoken, clock=None):
+            del keys[:]
+            try:
+                real_run(TMUX, plan, runner=lambda argv: keys.append(argv) or 0, sleep=lambda s: None, adopted=lambda: True,
+                         clock=clock or iter(range(0, 10 ** 6)).__next__, screen=lambda where: screen(), **({'spoken': spoken} if spoken else {}))
+            except (RuntimeError, TypeError) as error:   # TypeError: the old typist could not be told
+                return str(error)
+        typist.run = spoken_run
+        try:
+            typist._main({'terminal': TMUX, 'steps': steps, 'home': str(store.home), 'task': tid_s})
+        finally:
+            typist.run = real_run
+        check('the typist asks the same before /clear: nothing is typed', not keys, keys)
+        turns = iter([False, True, True, False, False, False])
+        error = play_with(steps, lambda: next(turns, False))
+        check('a turn spoken after /clear is waited out, then the carry line is typed', len(keys) == 4 and not error, (keys, error))
+        turns = iter([False])
+        error = play_with(steps, lambda: next(turns, True))
+        check('…and one that does not end: no carry line', len(keys) == 2 and error, (keys, error))
+        codex = typist.handoff_steps('codex', expect=None)
+        error = play_with(codex, lambda: True)
+        check('Codex: no /new while Orbit listens', not keys and error, (keys, error))
+        turns, told = iter([True, True, False, False]), []
+        real_run(TMUX, codex[2:], runner=lambda argv: 0, sleep=lambda s: None, adopted=lambda: True,
+                 clock=iter(range(0, 10 ** 6)).__next__, spoken=lambda: told.append(1) or next(turns, False),
+                 deliver=lambda terminal, wait, line: ('woken', [str(len(told))])) if has(continuity, 'spoken_turn') else None
+        check('…and its carry line waits the turn out', len(told) == 4, told)
+        marker.unlink()
+        count = len(typed)
+        check('Orbit is done listening: the supervisor hands off (control)', tick(tid_s, 's1') == 'handed_off' and len(typed) == count + 1)
 
         print('④ a draft left alone')
 
@@ -179,6 +226,10 @@ def main():
         pane['screen'] = VOICE['the last words are written down']
         check('spoken into again: it waits', still('d1')[1] == 'dictating' and len(typed) == count, still('d1'))
         pane['screen'] = screen('half an answer')
+        marker.write_text('hold')
+        held = still('d1')
+        check('Orbit listens to a turn: it waits too', held[1] == 'dictating' and len(typed) == count, held)
+        marker.unlink()
         done, why = still('d1')
         state = state_of(store, tid_d)
         check('the handoff starts, and the mod has it', done == tid_d and state.get('state') == 'auto' and state.get('claimed_by') == 'mod', (why, state))
