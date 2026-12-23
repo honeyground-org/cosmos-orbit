@@ -2128,6 +2128,7 @@ def _handle(store, event, payload, host):
                 # user's prompt reaching the inbox.
             task = store.get(task['id'])
         text = (payload.get('prompt') or '').strip()
+        typing = host == 'claude' and continuity.typing_told(store, session)
         from .requirements import classify
         if classify(text) == 'system':
             from .requirements import host_generated
@@ -2241,7 +2242,8 @@ def _handle(store, event, payload, host):
         task = watched(task)
         handed = continuity.auto_handoff(store, task, session, text, classify(text, learned(store)), host,
                                          closed=task['status'] in CLOSED, during_turn=during_turn,
-                                         transcript=payload.get('transcript_path'))
+                                         transcript=payload.get('transcript_path'), typing=typing,
+                                         own=False if payload.get('source') not in (None, 'user', 'sdk') else None)
         if handed:
             return refused(handed)
         task = continuity.carried_turn(store, task, session)
@@ -2495,9 +2497,12 @@ def context_decision(store, task, settle=False, message_only=False):
             seconds = reading_seconds(stop_answer(task, live.get('session')).get('chars'))
             body = ('Work remains, so Orbit starts a fresh context by itself once this turn ends%s and continues from the '
                     'checkpoint; there is nothing to type. A request you type first is carried over instead. '
+                    'It waits while you write%s. '
                     'Back to asking: cosmos-orbit context tell'
                     % (', after %d s to read this answer (the fresh conversation shows its end again)' % seconds
-                       if seconds else ''))
+                       if seconds else '',
+                       '' if data.get('host') != 'claude' else ' or speak' if not mod_present(store, live.get('session'))
+                       else ' or speak; words left alone for two minutes go along, unsent'))
         elif checkpointed and not closed and handoff_mode(store) == 'auto' and data.get('host') in ('claude', 'codex') \
                 and (detect() or (data.get('host') == 'claude' and mod_present(store, live.get('session')))):
             waiting = '' if asks else open_question(task)

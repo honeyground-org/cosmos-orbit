@@ -341,8 +341,11 @@ def record_stop(store, task, session, said=None):
         raise
 
 
-def tick(store, task_id, session, runner=None, sleep=time.sleep):
-    """One observation. No typing on busy/unknown/user input; at most once per stopped turn."""
+def tick(store, task_id, session, runner=None, sleep=time.sleep, draft=False):
+    """One observation. No typing on busy/unknown/user input; at most once per stopped turn.
+
+    `draft`: asked by the Claude Code mod for a draft the user left alone (hand_off_with_draft): only a handoff may start,
+    the one thing that needs no key, and the draft in the input does not hold it back."""
     from . import attach, continuity, typist, wake
     runner = runner or wake._run
     task = store.get(task_id)
@@ -352,7 +355,7 @@ def tick(store, task_id, session, runner=None, sleep=time.sleep):
     if attach.resolve(store, task['workspace'])[0] != 'on':
         return 'disabled'
     if store.paused(task_id) or task['status'] not in ('working', 'checking', 'verifying'):
-        if not store.paused(task_id):
+        if not store.paused(task_id) and not draft:
             tell(store, task, session, runner)           # the review it waited for decided: say so where it waits
         return 'settled'
     from .manager import diagnose
@@ -386,6 +389,9 @@ def tick(store, task_id, session, runner=None, sleep=time.sleep):
     handing_off = handoff_continues(store, task)
     if handoff_pending(task) and not handing_off:
         return 'awaiting_handoff'
+    if draft and not handing_off:
+        return 'no_handoff'
+    ready = ('empty', 'typing') if draft else ('empty',)
     mark = task['data'].get('supervision', {}).get(session, {})
     stop_at = _stop_at(store, task_id, session, mark)
     if not stop_at or mark.get('sent_for') == stop_at:
@@ -405,10 +411,11 @@ def tick(store, task_id, session, runner=None, sleep=time.sleep):
             terminal = found
             code, screen = runner(wake.screen_command(terminal))
     state = wake.read_state(screen) if code == 0 else 'unreadable'
-    if state != 'empty':
+    if state not in ready:
         return state
     if mode(store) != 'auto':
-        runner(wake.notify_command(terminal, 'Orbit: unfinished work is waiting; automatic continuation is disabled.'))
+        if not draft:                                    # asked every two minutes for a draft: once is enough
+            runner(wake.notify_command(terminal, 'Orbit: unfinished work is waiting; automatic continuation is disabled.'))
         return 'notify_only'
     from . import machine
     if machine.wake_blocked(store.home):
@@ -428,14 +435,15 @@ def tick(store, task_id, session, runner=None, sleep=time.sleep):
         if not phase or phase['state'] != 'idle' or phase['at'] > stop_at:
             return 'host_turn_active'
         code, screen = runner(wake.screen_command(terminal))
-        if code or wake.read_state(screen) != 'empty':
+        if code or wake.read_state(screen) not in ready:
             return 'input_changed'
         if handing_off:
             # Past the handoff point the continuation runs in a fresh context: same checks, a handoff instead of a line.
             if not handoff_continues(store, latest):
                 return 'changed'
             current.update(stop_at=stop_at, sent_for=stop_at, turn_open=False)
-            started = continuity.continue_in_fresh_context(store, latest, session, latest['data'].get('host'), terminal)
+            started = continuity.continue_in_fresh_context(store, latest, session, latest['data'].get('host'), terminal,
+                                                           by_mod=draft)
             if started:
                 wake.record_wake(store.home, terminal['target'])
             return 'handed_off' if started else 'awaiting_handoff'
@@ -448,6 +456,26 @@ def tick(store, task_id, session, runner=None, sleep=time.sleep):
             return 'send_failed'
         wake.record_wake(store.home, terminal['target'])
     return press_continuation(store, task_id, session, terminal, runner, sleep)
+
+
+def hand_off_with_draft(store, session, runner=None):
+    """The mod says the user's draft has stood unchanged for its two minutes: start the handoff that waits for it, if one
+    does and nothing else holds it back (the same checks as every supervisor's look; the user's voice too). The mod
+    then clears, and the draft stands in the fresh session's input as they left it, unsent. Returns (task id, '') or
+    (None, why)."""
+    from . import continuity
+    binding = store.session_task(session) if session else None
+    if not binding or not binding.get('task_id') or binding.get('ended'):
+        return None, 'the session has no task'
+    if not continuity.mod_present(store, session):
+        return None, 'the mod is not in use here'
+    if not handoff_pending(store.get(binding['task_id'])):
+        return None, 'no_handoff'
+    try:
+        outcome = tick(store, binding['task_id'], session, runner, draft=True)
+    except RuntimeError:
+        outcome = 'task_busy'
+    return (binding['task_id'], '') if outcome == 'handed_off' else (None, outcome)
 
 
 NOT_SENT = 'Orbit: the continuation line is still in your input; press Enter to send it.'

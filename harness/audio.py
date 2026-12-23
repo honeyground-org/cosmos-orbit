@@ -15,7 +15,9 @@ process has the microphone running, kAudioProcessPropertyIsRunningInput). Anywhe
 failed read) every answer is None and speech goes on as before.
 """
 import ctypes
+import os
 import struct
+import subprocess
 import sys
 
 TRANSPORTS = {'blue': 'bluetooth', 'blea': 'bluetooth-le', 'bltn': 'built-in', 'usb ': 'usb', 'hdmi': 'hdmi',
@@ -136,6 +138,27 @@ def recording():
         return pids
     except (OSError, ValueError):
         return None
+
+
+def speaking_here(pid=None, probe=None, parents=None):
+    """Whether the microphone runs for this process or one above it (`pid`, by default this one's parent): the Claude Code
+    that called Orbit is the one being spoken to. False also when it cannot be told (recording)."""
+    pids = (probe or recording)()
+    if not pids:
+        return False
+    if parents is None:
+        try:
+            listed = subprocess.run(['ps', '-axo', 'pid=,ppid='], capture_output=True, text=True, timeout=5).stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
+        parents = dict(tuple(int(part) for part in line.split()) for line in listed.splitlines() if len(line.split()) == 2)
+    pid, seen = pid or os.getppid(), set()
+    while pid and pid > 1 and pid not in seen:
+        if pid in pids:
+            return True
+        seen.add(pid)
+        pid = parents.get(pid)
+    return False
 
 
 def wireless(route):

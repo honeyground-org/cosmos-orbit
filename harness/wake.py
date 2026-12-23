@@ -43,6 +43,12 @@ CODEX_PLACEHOLDERS = ('Ask Codex to do anything', 'Ask a follow-up question')
 # Claude Code shows `Try "<example>"` in an empty input of a fresh session (2.1.318 builds it from eight examples,
 # some naming a file of the project); a user's text arrives after the same no-break space, so the shape decides.
 CLAUDE_PLACEHOLDER = re.compile(r'Try "[^"\n]{1,160}"')
+# Claude Code's voice input (measured 2.1.355, 2026-12-23): while someone speaks, and until the last words are written down,
+# the row above the box or, in a wide pane, a row under it ends with one of these at the right edge; before that a row under
+# it says "keep holding…" while the key is not held long enough yet. The box is empty then, and for a second or two after:
+# read as empty, a handoff started over the user's voice.
+VOICE = re.compile(r'(?:^|\s)\s{11,}(?:listening…(?: · tap to send)?|⏺ REC(?: · .{1,40})?|Transcribing…)$')
+VOICE_HELD = re.compile(r'(?:^\s*|· )keep holding…')
 SCREEN_LINES = 14        # the bottom rows read_state looks at
 # cmux read-screen returns only the bottom --lines rows; tmux capture-pane returns the whole pane. A tall cmux pane
 # put Codex's logo above the bottom 14 rows, so a fresh conversation never looked fresh and the automatic handoff gave
@@ -76,14 +82,46 @@ def _is_rule(line):
     return len(stripped) >= 10 and stripped.startswith(RULE) and stripped.endswith(RULE)
 
 
+def _input_box(screen):
+    """(the row above Claude Code's input box, what the box holds, the rows under it), or None: no box on the screen."""
+    lines = [line.rstrip() for line in (screen or '').splitlines()]
+    for i in range(len(lines) - 1, 0, -1):
+        if not lines[i].lstrip().startswith(CLAUDE_INPUT) or not _is_rule(lines[i - 1]):
+            continue
+        body = [lines[i].lstrip()[1:]]
+        for j, later in enumerate(lines[i + 1:], i + 1):
+            if _is_rule(later):
+                text = ' '.join(part.replace('\xa0', ' ').strip() for part in body).strip()
+                return (lines[i - 2] if i > 1 else '', '' if CLAUDE_PLACEHOLDER.fullmatch(text) else text,
+                        lines[j + 1:])
+            body.append(later)
+        return None                   # no closing rule: not the input box
+    return None
+
+
+def input_text(screen):
+    """What stands in Claude Code's input box, busy or not: '' when it is empty, None when the screen shows no box."""
+    box = _input_box(screen)
+    return box[1] if box else None
+
+
+def dictating(screen):
+    """True when Claude Code's screen says someone is speaking into its input (/voice). Only the rows at the box itself
+    are read: an answer that mentions these words is not a sign."""
+    box = _input_box(screen)
+    return bool(box) and (any(VOICE.search(row) for row in (box[0], *box[2])) or any(VOICE_HELD.search(row) for row in box[2]))
+
+
 def read_state(screen):
-    """'busy' | 'empty' | 'typing' | 'unknown' from the bottom of a terminal screen (plain text)."""
+    """'busy' | 'dictating' | 'empty' | 'typing' | 'unknown' from the bottom of a terminal screen (plain text)."""
     lines = [line.rstrip() for line in (screen or '').splitlines()]
     while lines and _blank(lines[-1]):
         lines.pop()                   # tmux returns the full pane height: the empty rows below the cursor
     lines = lines[-SCREEN_LINES:]
     if any(BUSY.search(line) for line in lines):
         return 'busy'
+    if dictating(screen):
+        return 'dictating'
     for i in range(len(lines) - 1, -1, -1):
         stripped = lines[i].lstrip()
         if stripped.startswith(CLAUDE_INPUT) and i > 0 and _is_rule(lines[i - 1]):
@@ -248,8 +286,8 @@ def deliver(terminal, sender='', when_busy='wait', wait=WAIT, runner=None, sleep
                 return 'throttled', []
             outcome, typed = submit(terminal, line, runner, sleep)
             return ('woken' if outcome == 'submitted' else outcome), typed
-        if state in ('typing', 'unknown', 'unreadable') and not notified:
-            text = ('A message%s is waiting; it is delivered when your input line is empty.' % who if state == 'typing'
+        if state in ('typing', 'dictating', 'unknown', 'unreadable') and not notified:
+            text = ('A message%s is waiting; it is delivered when your input line is empty.' % who if state in ('typing', 'dictating')
                     else 'A message%s is waiting for this session.' % who)
             runner(notify_command(terminal, text))
             notified = True

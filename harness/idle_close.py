@@ -154,7 +154,7 @@ def decide(store, task, session, at=None, runner=None, days=None):
     code, screen = (runner or wake._run)(wake.screen_command(terminal))
     seen = wake.read_state(screen) if code == 0 else 'unreadable'
     if seen != 'empty':
-        return skip({'busy': 'turn', 'typing': 'unsent_input'}.get(seen, 'not_at_input'))
+        return skip({'busy': 'turn', 'typing': 'unsent_input', 'dictating': 'unsent_input'}.get(seen, 'not_at_input'))
     return dict(out, action='close', why='idle', terminal=terminal)
 
 

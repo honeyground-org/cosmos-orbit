@@ -651,8 +651,9 @@ Code) or rollout (Codex) and hands the work over to a fresh session at a measure
      took the task over), and it works in any terminal, not only cmux or tmux. Orbit still decides: its prompt
      hook blocks the request and carries it; the mod acts only on that block and only after it took the handoff
      (`cosmos-orbit handoff-claim`), so exactly one of the mod and the typist acts. The typist waits three
-     seconds for the mod, then types as before; without the mod there is no wait. The mod also empties the input,
-     where Claude Code puts a blocked request back (left there, one Enter would run it twice). After the clear it
+     seconds for the mod, then types as before; without the mod there is no wait. The mod also takes your blocked
+     request out of the input, where Claude Code puts it back (left there, one Enter would run it twice), and
+     nothing else that stands there. After the clear it
      submits the carry line only once a fresh session took the task over (`handoff-claim --taken-over TASK`,
      polled up to 20 s); otherwise it submits nothing and says so, and the request stays carried. When either goes
      wrong (Claude Code refuses the `/clear`, or no fresh session takes over), the mod reports it at once with its
@@ -711,6 +712,36 @@ Code) or rollout (Codex) and hands the work over to a fresh session at a measure
      exactly once: by the old session if it runs another turn (its brief shows `HELD REQUEST`), or by
      the fresh session after your `/clear`, into which Orbit then types the carry line itself once
      its input line is empty.
+
+     **Never over what you are writing (2026-12-23).** That day a helper's message reached an idle 332k session while
+     the user was putting an answer together; Orbit handed off on it, and the answer was erased with the input. Now:
+
+     - *While you type.* A message you did not send (a helper's, another session's, a plugin's, a schedule's) starts no
+       handoff while your input holds a draft, past the ceiling too: it goes through as usual, the ledger records
+       `handoff_deferred` with "the user is typing", a toast says so once a handoff waits, and your own next message
+       hands off and is carried.
+     - *While you speak.* Nothing starts, your own request included (`handoff_deferred`, "the user is dictating"): a
+       request a hook blocks comes back into the input, and that ends Claude Code's dictation, so the words after it
+       would be lost. Known from the microphone running for this session's process, from the voice signs the pane
+       shows (the input is still empty for a second or two after you begin), and from Orbit's own `listen` when it
+       takes one turn; a conversation left open (`continuous`, `pinned`) holds nothing back.
+     - *Words you leave alone.* After two minutes without a change in the input, the handoff that waits goes ahead
+       and your draft goes along: `/clear` leaves the input as it is, so the draft stands in the fresh session's
+       input, unsent, while the work continues there. Only when everything else is ready too: the turn is over, the
+       answer has been on screen for its reading time and asks you nothing, no review runs. It needs the mod and cmux
+       or tmux; Codex waits for you.
+     - *Once a handoff has started.* What you type goes along. The mod takes only your returned request out of the
+       input, and not while you speak; a message you send before it could goes without that request. Before it writes
+       over an input that holds more than the request, it saves the text to `drafts/` in Orbit's home (private, the
+       newest twenty), and should a later `/clear` empty the input, the draft is put back.
+
+     The mod reads the input itself (0.1 ms) and starts a process (`cosmos-orbit handoff-claim --session S` with
+     `--typing`, `--speaking` or `--still`) only when it holds a draft or a returned request; without the mod, Orbit
+     reads the pane. The typist presses no ctrl+u after a message you did not send, and looks at the pane once more
+     before each of its two lines: when it sees your words or your voice there, it presses nothing, the attempt counts
+     as failed, and the message goes with the next one. Measured in Claude Code 2.1.355. What it cannot tell: a
+     character typed in the instant between the mod's reading and its taking your returned request out; and, without
+     the mod, words typed beside a returned request that the input shows only in part or as a pasted chip.
 
      **A failed attempt is tried again (2026-11-24).** One automatic `/clear` that did not take effect used to
      leave the session asking you for `/clear` at every stop, until it had grown to 778k (point 300k). Now Orbit
