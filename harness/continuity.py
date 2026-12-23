@@ -994,7 +994,7 @@ def auto_handoff(store, task, session, text, kind, host, closed=False, terminal=
     mod = host == 'claude' and mod_present(store, session) and not (retry_ready(state) and terminal)
     if not terminal and not mod:
         return None
-    if host == 'claude' and dictating(store, terminal):
+    if dictating(store, terminal) if host == 'claude' else spoken_turn(store.home):
         return _defer(store, task, session, 'the user is dictating; the next request hands off', ceiling)
     if typing or (host == 'claude' and not own and not mod_present(store, session) and not typist.input_free(terminal)):
         return _defer(store, task, session, 'the user is typing; the next request hands off', ceiling)
@@ -1189,6 +1189,14 @@ def mod_present(store, session):
     return bool(session and background_on(store) and store.preference(MOD_KEY + session))
 
 
+def spoken_turn(home):
+    """True while Orbit itself listens to one spoken turn (cosmos-orbit listen, hold, walkie): its words are about to be
+    typed into the pane the keyboard is in, whichever that is, so no handoff starts and no pane is typed into for one.
+    A conversation left open does not count: it stays open for hours."""
+    from . import listen
+    return any(how in SPOKEN_TURNS for _, how in listen.running(home) + listen.writing(home))
+
+
 def dictating(store, terminal=None, probe=None, parents=None, reader=None):
     """How it is known that the user is speaking into this Claude Code session now ('listen', 'microphone', 'screen'), or
     None. Called by the session's own hook or mod.
@@ -1199,8 +1207,8 @@ def dictating(store, terminal=None, probe=None, parents=None, reader=None):
     listening for one turn (it types into the pane the keyboard is in, which can be this one), the microphone running for
     this session's process (audio.speaking_here), and what the pane shows (wake.dictating: the moments before the
     microphone opens and after it closes)."""
-    from . import audio, listen, typist, wake
-    if any(how in SPOKEN_TURNS for _, how in listen.running(store.home)):
+    from . import audio, typist, wake
+    if spoken_turn(store.home):
         return 'listen'
     if audio.speaking_here(probe=probe, parents=parents):
         return 'microphone'

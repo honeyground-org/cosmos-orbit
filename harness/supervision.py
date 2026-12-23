@@ -403,6 +403,8 @@ def tick(store, task_id, session, runner=None, sleep=time.sleep, draft=False):
         return 'host_turn_active'
     if handing_off and reading_left(task, session, stop_at) > 0:
         return 'reading'                                 # the answer stays on screen a while; typing still cancels it
+    if continuity.spoken_turn(store.home):
+        return 'dictating'                               # Orbit listens: the words are typed where the keyboard is
     recorded = terminal
     code, screen = runner(wake.screen_command(terminal))
     if code != 0:
@@ -435,7 +437,7 @@ def tick(store, task_id, session, runner=None, sleep=time.sleep, draft=False):
         if not phase or phase['state'] != 'idle' or phase['at'] > stop_at:
             return 'host_turn_active'
         code, screen = runner(wake.screen_command(terminal))
-        if code or wake.read_state(screen) not in ready:
+        if code or wake.read_state(screen) not in ready or continuity.spoken_turn(store.home):
             return 'input_changed'
         if handing_off:
             # Past the handoff point the continuation runs in a fresh context: same checks, a handoff instead of a line.

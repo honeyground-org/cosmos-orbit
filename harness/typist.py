@@ -104,11 +104,28 @@ def input_free(terminal, screen=None):
     return not (shown or '').strip() or (input_text(shown) == '' and not dictating(shown))
 
 
-def typed_beside(shown, request):
-    """True when the input shows the whole request that came back and something else with it: the user went on typing.
-    A long request the box shows only a part of, or a paste shown as a chip, is not such a proof."""
-    box, own = ''.join((shown or '').split()), ''.join((request or '').split())
-    return bool(own) and own in box and box != own
+PASTED = re.compile(r'<pasted_content\b[^>]*>.*?</pasted_content[^>]*>', re.S)  # a paste in the prompt a hook reads
+CHIP = re.compile(r'\[Pasted text #\d+(?: \+(\d+) lines?)?\]')                 # the same paste as the input shows it
+
+
+def holds_only(shown, request):
+    """True when the input is seen to hold nothing but the request that came back (or nothing at all): only then may
+    ctrl+u be pressed. `shown` is wake.input_text: None when the box is not on the screen or its top has scrolled out of
+    it (a text taller than the pane), so what stands above cannot be seen. White space is not compared: rows wrap.
+
+    A paste stands there as a chip. The prompt a hook reads marks each paste (2.1.355), so the two are compared piece by
+    piece; without marks (an older Claude Code), one chip may stand for the request's lines when it counts as many."""
+    if shown is None:
+        return False
+    box, own = CHIP.sub('\0', shown), PASTED.sub('\0', request or '')
+    squeezed = [''.join(text.split()) for text in (box, own)]
+    if not squeezed[0] or squeezed[0] == squeezed[1]:
+        return True
+    chips = CHIP.findall(shown)
+    if len(chips) != 1 or not chips[0] or '\0' in own or own.count('\n') != int(chips[0]):
+        return False
+    before, after = squeezed[0].split('\0')
+    return len(squeezed[1]) > len(before) + len(after) and squeezed[1].startswith(before) and squeezed[1].endswith(after)
 
 
 def handoff_steps(host, presses=3, settle=1.5, adopt_wait=25.0, new_wait=40.0, deliver_wait=60.0, expect='',
@@ -117,8 +134,10 @@ def handoff_steps(host, presses=3, settle=1.5, adopt_wait=25.0, new_wait=40.0, d
 
     `request` is what the input may hold when the typing starts: the user's own request, which comes back when a hook
     blocks it, or '' when nothing does (a helper's message, the supervisor). Anything else there is the user's, and
-    the 'draft' step stops before a key is pressed; again before the carry line, as the fresh session's input is theirs
-    too (the task is taken over by then, so their own message carries the request on).
+    the 'draft' step stops before a key is pressed (holds_only); again once ctrl+u emptied it, and before the carry
+    line, as the fresh session's input is theirs too (the task is taken over by then, so their own message carries the
+    request on). 'quiet' waits a spoken turn out before the last line, as 'deliver' does in Codex: what is said lands
+    in a pane.
 
     Codex (0.166, measured 2026-11-05 in tmux): the blocked prompt does not come back into the input, so nothing is
     emptied; /new in a Git repository first asks where the conversation runs (Enter keeps the current worktree);
@@ -135,9 +154,15 @@ def handoff_steps(host, presses=3, settle=1.5, adopt_wait=25.0, new_wait=40.0, d
     grace = [('mod_grace', mod_grace)] if mod_grace else []
     draft = [('draft', request)] if request is not None else []
     return ([('wait', settle)] + grace + draft + clear_steps(presses)
+            + ([('emptied', EMPTIED_SECONDS)] if request else [])
             + [('text', '/clear'), ('key', 'enter'),
-               ('adopted', adopt_wait)] + ([('draft', '')] if request is not None else [])
+               ('adopted', adopt_wait)] + ([('quiet', QUIET_SECONDS), ('draft', '')] if request is not None else [])
             + [('text', CARRY_LINE), ('key', 'enter')])
+
+
+QUIET_SECONDS = 60       # a spoken turn is waited out this long before the carry line
+EMPTIED_SECONDS = 3      # the screen shows the input empty a moment after the last ctrl+u
+READS = 4                # an unreadable pane is read again before ctrl+u is given up
 
 
 BLOCKED = 'Blocked by hook'
@@ -281,14 +306,16 @@ def _failed(terminal, code):
 
 
 def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time.monotonic, deliver=None, screen=None,
-        find=None, claim=None, alive=alive):
+        find=None, claim=None, alive=alive, spoken=None):
     """Perform the steps; returns the argv list that ran. Stops at the first failure.
 
     An 'adopted' step waits until `adopted()` is true: the fresh session took the task over. Without it, or
     when the wait runs out, the typing stops, so the carry line never lands in the old session. A 'deliver'
     step types the carry line once the screen shows an empty input line (wake.deliver), never over the user's
     own typing. A 'clear' step empties the input of the prompt a hook just blocked (clear_steps). A text/key step
-    may be {'text'|'key': value, 'force': True}; force is a cmux-only exception, never inherited by a later step."""
+    may be {'text'|'key': value, 'force': True}; force is a cmux-only exception, never inherited by a later step.
+    `spoken()`: whether Orbit itself listens to a spoken turn now (continuity.spoken_turn), whose words are about to be
+    typed into the pane the keyboard is in; no handoff begins then."""
     runner = runner or _terminal_run
     done = []
 
@@ -303,14 +330,40 @@ def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time
         if kind == 'wait':
             sleep(value)
             continue
-        if kind == 'draft':
-            if not watch_only:
-                from .wake import dictating, input_text
-                shown = (screen or (lambda where: read_pane(where, where['target'])))(terminal)
-                if dictating(shown):
-                    raise RuntimeError('the user is speaking into this pane; nothing was typed')
-                if typed_beside(input_text(shown), value) if value else not input_free(terminal, lambda where: shown):
-                    raise RuntimeError('the user is typing in this pane; nothing was typed')
+        if kind in ('draft', 'emptied', 'quiet'):
+            if watch_only:
+                continue
+            from .wake import dictating, input_text
+            look = screen or (lambda where: read_pane(where, where['target']))
+            if kind == 'quiet':
+                deadline = clock() + value
+                while ((spoken and spoken()) or dictating(look(terminal))) and clock() < deadline:
+                    sleep(0.5)
+                if spoken and spoken():
+                    raise RuntimeError('the user is still speaking to Orbit; the carry line was not typed')
+                continue
+            if kind == 'emptied':
+                deadline = clock() + value
+                while not input_free(terminal, look) and clock() < deadline:
+                    sleep(0.25)
+                if not input_free(terminal, look):
+                    raise RuntimeError('the user is typing in this pane; /clear was not typed')
+                continue
+            if spoken and spoken():
+                raise RuntimeError('the user is speaking to Orbit; nothing was typed')
+            shown = look(terminal)
+            for _ in range(READS if value else 0):
+                if (shown or '').strip():
+                    break
+                sleep(0.3)
+                shown = look(terminal)
+            if dictating(shown):
+                raise RuntimeError('the user is speaking into this pane; nothing was typed')
+            if value and not holds_only(input_text(shown), value):
+                raise RuntimeError('the input is not seen to hold only the request that came back (the user is typing, or '
+                                   'the pane does not show it all); nothing was typed')
+            if not value and not input_free(terminal, lambda where: shown):
+                raise RuntimeError('the user is typing in this pane; nothing was typed')
             continue
         if kind == 'clear':
             if watch_only:
@@ -340,6 +393,8 @@ def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time
         if watch_only and kind != 'adopted':
             continue
         if kind == 'codex_new':
+            if spoken and spoken():
+                raise RuntimeError('the user is speaking to Orbit; nothing was typed')
             if screen is None:
                 from .wake import _run, screen_command
                 screen = lambda where: _run(screen_command(where))[1]  # noqa: E731
@@ -350,6 +405,11 @@ def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time
         if kind == 'deliver':
             if deliver is None:
                 from .wake import deliver
+            deadline = clock() + QUIET_SECONDS
+            while spoken and spoken() and clock() < deadline:
+                sleep(0.5)
+            if spoken and spoken():
+                raise RuntimeError('the user is still speaking to Orbit; the carry line was not typed')
             outcome, typed = deliver(terminal, wait=value, line=CARRY_LINE)
             done.extend(typed)
             if outcome != 'woken':
@@ -437,7 +497,12 @@ def _main(request):
                 time.sleep(0.25)
             return typist_claim(store, request['task'])
     try:
-        run(request['terminal'], [tuple(step) for step in request['steps']], adopted=adopted, claim=claim)
+        def spoken():
+            from .continuity import spoken_turn
+            return spoken_turn(request['home'])
+
+        run(request['terminal'], [tuple(step) for step in request['steps']], adopted=adopted, claim=claim,
+            spoken=spoken if request.get('home') and request.get('task') else None)
         outcome()
         return 0
     except Exception as error:  # the log, and for a route switch the session's next prompt

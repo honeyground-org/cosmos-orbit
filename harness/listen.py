@@ -234,10 +234,20 @@ def recording_file(home, pid=None):
     return Path(home) / 'voice' / ('listen.%d.rec' % (pid or os.getpid()))
 
 
-def running(home):
+def words_file(home, pid=None):
+    return Path(home) / 'voice' / ('listen.%d.words' % (pid or os.getpid()))
+
+
+def writing(home):
+    """[(pid, how)] of the turns recorded and not yet handed on: their words are being written down, and are about to be
+    typed into the pane the keyboard is in. Gone just before they are, so the request they make is no longer one."""
+    return running(home, 'words')
+
+
+def running(home, kind='rec'):
     """[(pid, how)] of the listenings recording now (their recording files, their processes alive)."""
     found = []
-    for path in (Path(home) / 'voice').glob('listen.*.rec'):
+    for path in (Path(home) / 'voice').glob('listen.*.' + kind):
         try:
             pid = int(path.name.split('.')[1])
             os.kill(pid, 0)
@@ -462,6 +472,7 @@ def deliver(store, text, env, view, selected, run, speak, typer, copy):
     name = go.label(workspace, terminal)
     kind = session['kind']
     target = {'cli': view['cli'], 'kind': 'cmux', 'target': active}
+    _handed_on(store.home)
     try:
         if typer:
             typer(target, [('text', text), ('key', 'enter')])
@@ -503,9 +514,23 @@ def _kept(text, line, why, speak, copy, run, pane=None):
     return result
 
 
-def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=None, run=None, speak=None,
-         typer=None, copy=None, play=None, korean=True, spawn=None):
-    """One call: record (how: hold, listen; None: the setting), write down, act. A dict of what happened."""
+def turn(store, *given, **named):
+    """One call: record (how: hold, listen; None: the setting), write down, act. A dict of what happened (_turn)."""
+    try:
+        return _turn(store, *given, **named)
+    finally:
+        _handed_on(store.home)
+
+
+def _handed_on(home):
+    try:
+        words_file(home).unlink()
+    except OSError:
+        pass
+
+
+def _turn(store, how=None, environ=None, source=None, stopped=None, transcriber=None, run=None, speak=None,
+          typer=None, copy=None, play=None, korean=True, spawn=None):
     from . import voice_engines
     env = os.environ if environ is None else environ
     home = Path(store.home)
@@ -586,6 +611,8 @@ def turn(store, how=None, environ=None, source=None, stopped=None, transcriber=N
     if why == 'cancelled':                              # a double tap: the conversation that follows speaks for it
         return dict(result, did='cancelled', reason='Orbit: cancelled by a second press (a double tap starts the '
                                                     'conversation); nothing written down or sent.')
+    if ear.heard:
+        words_file(home).write_text(how)
     cue('stop', play)
     if not ear.heard:
         return dict(result, **act(store, '', env, run, speak, typer, copy, spawn))
