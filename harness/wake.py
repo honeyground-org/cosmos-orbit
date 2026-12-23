@@ -83,7 +83,8 @@ def _is_rule(line):
 
 
 def _input_box(screen):
-    """(the row above Claude Code's input box, what the box holds, the rows under it), or None: no box on the screen."""
+    """(the row above Claude Code's input box, the rows of text in it, the rows under it), or None: no box on the screen.
+    An empty box is one empty row."""
     lines = [line.rstrip() for line in (screen or '').splitlines()]
     for i in range(len(lines) - 1, 0, -1):
         if not lines[i].lstrip().startswith(CLAUDE_INPUT) or not _is_rule(lines[i - 1]):
@@ -91,16 +92,24 @@ def _input_box(screen):
         body = [lines[i].lstrip()[1:]]
         for j, later in enumerate(lines[i + 1:], i + 1):
             if _is_rule(later):
-                text = ' '.join(part.replace('\xa0', ' ').strip() for part in body).strip()
-                return (lines[i - 2] if i > 1 else '', '' if CLAUDE_PLACEHOLDER.fullmatch(text) else text,
+                rows = [part.replace('\xa0', ' ').strip() for part in body]
+                return (lines[i - 2] if i > 1 else '', [''] if CLAUDE_PLACEHOLDER.fullmatch(' '.join(rows).strip()) else rows,
                         lines[j + 1:])
             body.append(later)
-        return None                   # no closing rule: not the input box
+        if lines[i].startswith(CLAUDE_INPUT):
+            return None               # no closing rule: not the input box
+        # an indented one is the row chosen in the menu that opens under the box when "/" is typed: the box is above it
     return None
 
 
 def input_text(screen):
     """What stands in Claude Code's input box, busy or not: '' when it is empty, None when the screen shows no box."""
+    box = _input_box(screen)
+    return ' '.join(box[1]).strip() if box else None
+
+
+def input_rows(screen):
+    """The same, row by row as the pane shows it: [''] when it is empty, None when the screen shows no box."""
     box = _input_box(screen)
     return box[1] if box else None
 

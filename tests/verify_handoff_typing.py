@@ -8,11 +8,13 @@ emptied the input before its /clear: the answer was gone. Replayed with syntheti
   ① the mod says a draft is in the input: no handoff on that prompt, past the ceiling too; the user's own message then
     hands off with its text (control: no draft, handed off at once)
   ② without the mod the pane is read, and no ctrl+u is sent for a message the user did not send
-  ③ the typist looks again just before it types, and stops on the user's words with no key pressed
+  ③ the typist looks again just before it types, and stops on the user's words with no key pressed; words typed after any
+    one of its keys, from the first ctrl+u to the last, stay in the input (a box that ctrl+u really empties)
   ④ the mod itself (claude plugin test, when Claude Code is installed)
 
 Nothing types into a terminal or starts a model: the store is a temporary folder, the terminal and typist are fakes.
 """
+import itertools
 import os
 from pathlib import Path
 import shutil
@@ -34,6 +36,54 @@ FREE = getattr(typist, 'input_free', None)
 
 def screen(text=''):
     return 'an answer\n%s\n❯ %s\n%s\n  auto mode on\n' % (RULE, text, RULE)
+
+
+class Box:
+    """Claude Code's input as measured (2.1.355, tmux): ctrl+u takes the text of the last row, or the line break before
+    it, and many in one write are taken for a paste; "/" opens a menu under the box; Enter sends what stands there. cmux
+    refuses an unforced write while a draft stands there that it did not type. `draft` is typed by the user right after
+    the write number `after`; `late`: the screen shows a write only a wait later."""
+
+    def __init__(self, terminal, rows, draft='', after=None, late=False):
+        self.kind, self.rows, self.draft, self.after, self.late = terminal['kind'], list(rows), draft, after, late
+        self.keys, self.sent, self.own, self.old = [], [], '', None
+
+    def key(self, argv):
+        self.old, code = list(self.rows), 0
+        times = argv.count('C-u') or argv[-1].count('\x15')
+        name = 'ctrl+u' if times else {'enter': 'Enter'}.get(argv[-1], argv[-1])
+        if self.kind == 'cmux' and '--force' not in argv and self.rows not in ([''], [self.own]):
+            code = 1
+        elif name == 'ctrl+u':
+            for _ in range(times if times < 32 else 0):
+                if self.rows[-1]:
+                    self.rows[-1] = ''
+                elif len(self.rows) > 1:
+                    self.rows.pop()
+        elif name == 'Enter':
+            self.sent.append('\n'.join(self.rows))
+            self.rows, self.own = [''], ''
+        else:
+            self.rows[-1] += name
+            self.own = name
+        self.keys.append(name)
+        if len(self.keys) == self.after:
+            self.rows[-1] += self.draft
+        return code
+
+    def screen(self, where=None):
+        rows = self.old if self.late and self.old else self.rows
+        return screen('\n  '.join(rows)) + ('' if rows[0][:1] != '/' else RULE.join(('', '\n  ❯ /clear    Start a new session\n')))
+
+    def wait(self, seconds):
+        self.old = None
+
+    def play(self, terminal, request):
+        try:
+            typist.run(terminal, typist.handoff_steps('claude', typist.clear_presses(request), request=request), runner=self.key,
+                       sleep=self.wait, adopted=lambda: self.wait(1) or True, clock=itertools.count().__next__, screen=self.screen)
+        except RuntimeError as error:
+            return str(error)
 
 
 def deferred(store, tid):
@@ -170,6 +220,33 @@ def main():
         except RuntimeError:
             pass
         check('words typed while the request is being erased: /clear is not typed onto them', '/clear' not in [k[-1] for k in keys], keys[-3:])
+        long = '\n'.join('point %d of the request' % i for i in range(12))
+        both = ['/clear', typist.CARRY_LINE]
+        for terminal, (name, sent, rows), late in itertools.product((TMUX, CMUX) if FREE else (), (
+                ('a short request', 'add csv', ['add csv']), ('a request of 12 lines', long, long.split('\n')),
+                ('32 pasted lines, one chip', 'Read this ' + marked, ['Read this [Pasted text #1 +31 lines]'])), (False, True)):
+            what = '%s, %s%s' % (name, terminal['kind'], ', a slow screen' if late else '')
+            box = Box(terminal, rows, late=late)
+            error = box.play(terminal, sent)
+            erasing = box.keys.count('ctrl+u')
+            check('%s: erased in as few writes as it takes, then both lines are sent (control)' % what, not error and box.sent == both
+                  and erasing == (1 + (2 * len(rows) - 1) // 20) * (2 if terminal is CMUX else 1) and box.rows == [''], (error, erasing, box.sent))
+            lost = []
+            for after in range(1, erasing + 1):
+                for draft in ('NEWDRAFT', sent[:3]):              # also words that read like the request
+                    box = Box(terminal, rows, draft, after, late)
+                    error = box.play(terminal, sent)
+                    if not error or box.sent or not box.rows[-1].endswith(draft):
+                        lost.append((after, draft, error, box.rows[-1:], box.sent))
+            check('%s: words typed after any of the %d writes of ctrl+u stay in the input, nothing is sent' % (what, erasing), not lost,
+                  (len(lost), lost[:2]))
+            box = Box(terminal, rows, 'NEWDRAFT', erasing + 1, late)
+            error = box.play(terminal, sent)
+            check('%s: words typed onto /clear: Enter is not pressed' % what, error and not box.sent and 'NEWDRAFT' in box.rows[0], (error, box.sent))
+            box = Box(terminal, rows, 'NEWDRAFT', erasing + 3, late)
+            error = box.play(terminal, sent)
+            check('%s: words typed onto the carry line: Enter is not pressed' % what, error and box.sent == both[:1] and 'NEWDRAFT' in box.rows[0],
+                  (error, box.sent))
         if FREE:
             check('a busy screen shows its draft too; an empty box, its example and an unreadable pane are free',
                   not typist.input_free(TMUX, lambda w: screen('mine') + 'esc to interrupt') and typist.input_free(TMUX, lambda w: screen())

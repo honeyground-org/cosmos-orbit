@@ -742,8 +742,13 @@ Code) or rollout (Codex) and hands the work over to a fresh session at a measure
      before each of its two lines: when it sees your words or your voice there, it presses nothing, the attempt counts
      as failed, and the message goes with the next one. After your own request it presses ctrl+u only when the input is
      seen to hold that request and nothing else (a paste is compared as its chip); a request taller than the pane, or a
-     pane it cannot read, is left alone. Measured in Claude Code 2.1.355. What it cannot tell: a character typed in the
-     instant between a reading and the keys that follow it.
+     pane it cannot read, is left alone. It presses as often as the rows on the screen need, in one write (up to 20 at a
+     time), and reads the input again before every write and before each Enter: what you type meanwhile stays where it
+     is, and nothing is sent with it. Measured in Claude Code 2.1.355 (tmux; cmux with a fake terminal only). What it
+     cannot tell: a character typed in the instant between a reading and the write that follows it, about 10 ms (longer
+     when the host is slow to draw), once when the request is erased and once before each Enter. In 60 live trials that
+     began to type 20 characters just as the typist worked, 10 of 1200 characters were lost (193 before this), at most
+     one in a trial but for one; `/clear` entered by hand loses one the same way in 5 of 60.
 
      **A failed attempt is tried again (2026-11-24).** One automatic `/clear` that did not take effect used to
      leave the session asking you for `/clear` at every stop, until it had grown to 778k (point 300k). Now Orbit
