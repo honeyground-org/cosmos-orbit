@@ -62,8 +62,9 @@ def host_generated(text):
 
 # Another session's message (a subagent, a teammate) delivered as a prompt: it runs a turn and travels with a handoff like
 # a request, but it is that agent's words, so it never changes the goal, reopens a task or opens one (2026-11-25: a
-# teammate's ledger report was recorded as the user changing the request, and the session was asked to revise).
-_AGENT = re.compile(r'^\s*<(agent-message|teammate-message)\b', re.I)
+# teammate's ledger report was recorded as the user changing the request, and the session was asked to revise). Another
+# local session's message comes as <cross-session-message> (measured 2.1.355, 2026-12-23: recorded as the user's words).
+_AGENT = re.compile(r'^\s*(?:Another Claude session sent a message[^\n]*\n\s*)?<(agent-message|teammate-message|cross-session-message)\b', re.I)
 
 
 # A go-ahead is any combination of these, ignoring spaces, punctuation and politeness endings.

@@ -312,6 +312,12 @@ def main(argv=None):
                                                        '(it clears and submits; nothing is typed), or --hello once per session')
     claim_cmd2.add_argument('--session', required=True)
     claim_cmd2.add_argument('--hello', action='store_true', help='Say the mod is loaded in this session')
+    claim_cmd2.add_argument('--typing', action='store_true', help='Say the user has a draft in the input as a prompt they did '
+                                                                  'not send arrives: no handoff starts on it')
+    claim_cmd2.add_argument('--speaking', action='store_true', help='Whether the user is speaking into this session now: the mod '
+                                                                    'writes nothing into the input then')
+    claim_cmd2.add_argument('--still', action='store_true', help='Say the draft in the input has stood unchanged for two minutes: '
+                                                                 'start the handoff that waits for it, if one does')
     claim_cmd2.add_argument('--taken-over', metavar='TASK', help='Whether a fresh session took TASK over (exit 0) or not yet (exit 1)')
     claim_cmd2.add_argument('--failed', metavar='REASON', help='The handoff this session took did not take effect: record '
                                                                'why (Orbit tries again at the next stop)')
@@ -868,9 +874,23 @@ def main(argv=None):
                 failed_task = continuity.mod_failed(store, args.session, args.failed)
                 print(json.dumps({'recorded': bool(failed_task), 'task': failed_task}))
                 return 0 if failed_task else 1
-            if args.hello:
+            if args.speaking:
+                by = continuity.dictating(store, typist.detect())
+                print(json.dumps({'speaking': bool(by), 'by': by}))
+                return 0
+            if args.still:
+                from .supervision import hand_off_with_draft
+                task_id, why = hand_off_with_draft(store, args.session)
+                print(json.dumps({'claimed': True, 'task': task_id, 'carry_line': typist.CARRY_LINE} if task_id
+                                 else {'claimed': False, 'reason': why}))
+                return 0 if task_id else 1
+            if args.typing:
+                result = {'typing': True, 'waits': continuity.mod_typing(store, args.session)}
+            elif args.hello:
                 continuity.mod_hello(store, args.session)
                 result = {'hello': True, 'handoff_prefix': continuity.HANDOFF_PREFIX,
+                          'inflight_prefix': continuity.INFLIGHT_PREFIX,
+                          'drafts': continuity.drafts_folder(store),
                           'background': continuity.background_on(store)}
             else:
                 task_id, why = continuity.claim_handoff(store, args.session, 'mod')

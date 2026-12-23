@@ -95,9 +95,30 @@ def clear_steps(presses):
     return [('clear', presses)] if presses > 0 else []
 
 
+def input_free(terminal, screen=None):
+    """True when Claude Code's input in this pane holds nothing, or the pane cannot be read at all. A screen that shows
+    text there, someone speaking into it, or no input box, is not free: a line typed onto it would be sent as part of
+    what the user wrote."""
+    from .wake import dictating, input_text
+    shown = (screen or (lambda where: read_pane(where, where['target'])))(terminal)
+    return not (shown or '').strip() or (input_text(shown) == '' and not dictating(shown))
+
+
+def typed_beside(shown, request):
+    """True when the input shows the whole request that came back and something else with it: the user went on typing.
+    A long request the box shows only a part of, or a paste shown as a chip, is not such a proof."""
+    box, own = ''.join((shown or '').split()), ''.join((request or '').split())
+    return bool(own) and own in box and box != own
+
+
 def handoff_steps(host, presses=3, settle=1.5, adopt_wait=25.0, new_wait=40.0, deliver_wait=60.0, expect='',
-                  mod_grace=0):
+                  mod_grace=0, request=None):
     """Claude Code: empty the input, /clear, and the carry line once the task was taken over.
+
+    `request` is what the input may hold when the typing starts: the user's own request, which comes back when a hook
+    blocks it, or '' when nothing does (a helper's message, the supervisor). Anything else there is the user's, and
+    the 'draft' step stops before a key is pressed; again before the carry line, as the fresh session's input is theirs
+    too (the task is taken over by then, so their own message carries the request on).
 
     Codex (0.166, measured 2026-11-05 in tmux): the blocked prompt does not come back into the input, so nothing is
     emptied; /new in a Git repository first asks where the conversation runs (Enter keeps the current worktree);
@@ -112,9 +133,11 @@ def handoff_steps(host, presses=3, settle=1.5, adopt_wait=25.0, new_wait=40.0, d
     # Claude Code with Orbit's mod loaded: the mod clears the session and submits the carry line through the host's
     # own API, nothing typed; the typist waits `mod_grace` for it to take the handoff, then only watches the takeover.
     grace = [('mod_grace', mod_grace)] if mod_grace else []
-    return ([('wait', settle)] + grace + clear_steps(presses)
+    draft = [('draft', request)] if request is not None else []
+    return ([('wait', settle)] + grace + draft + clear_steps(presses)
             + [('text', '/clear'), ('key', 'enter'),
-               ('adopted', adopt_wait), ('text', CARRY_LINE), ('key', 'enter')])
+               ('adopted', adopt_wait)] + ([('draft', '')] if request is not None else [])
+            + [('text', CARRY_LINE), ('key', 'enter')])
 
 
 BLOCKED = 'Blocked by hook'
@@ -279,6 +302,15 @@ def run(terminal, steps, runner=None, sleep=time.sleep, adopted=None, clock=time
     for kind, value in steps:
         if kind == 'wait':
             sleep(value)
+            continue
+        if kind == 'draft':
+            if not watch_only:
+                from .wake import dictating, input_text
+                shown = (screen or (lambda where: read_pane(where, where['target'])))(terminal)
+                if dictating(shown):
+                    raise RuntimeError('the user is speaking into this pane; nothing was typed')
+                if typed_beside(input_text(shown), value) if value else not input_free(terminal, lambda where: shown):
+                    raise RuntimeError('the user is typing in this pane; nothing was typed')
             continue
         if kind == 'clear':
             if watch_only:

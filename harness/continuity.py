@@ -947,7 +947,7 @@ ASK_STATES = ('recommended', 'asked')  # past the point, no checkpoint for this 
 
 
 def auto_handoff(store, task, session, text, kind, host, closed=False, terminal=None, spawn=None, during_turn=False,
-                 transcript=None):
+                 transcript=None, typing=False, own=None):
     """Auto mode: the user's next request after a checkpointed handoff starts the fresh context by itself.
 
     The request is carried in the ledger, the prompt is blocked here, and a detached typist types /clear and one
@@ -963,7 +963,17 @@ def auto_handoff(store, task, session, text, kind, host, closed=False, terminal=
     session beside its brief), and a missing checkpoint no longer holds it: Orbit writes one from the ledger. 2026-11-18:
     a question at 17:00 and an unsure prompt at 17:13 were answered in a 511k+ context, and the session reached 677k.
     During a turn it still waits (the 2026-11-05 rule above): the tool-call notice (midturn.py) ends that turn.
+
+    Never while the user is typing, past the ceiling too. 2026-12-23 09:49 KST: a helper's message reached an idle 332k
+    session while the user was putting an answer together in its input; Orbit handed off on it, and the answer was
+    erased with the input. The user asked that a handoff stop before it starts while they are typing. The message goes
+    through and the handoff waits for the next occasion, at the latest the user's own message, which is then carried
+    (or two minutes with the draft untouched: supervision.hand_off_with_draft). `typing`: the mod
+    read a draft in the input just before this prompt. Never while they are
+    dictating either, their own request included (dictating). `own`: the user sent this prompt (None: judged by its kind);
+    without the mod, the pane is read when they did not.
     Returns the hook reply, or None to let the prompt through."""
+    own = kind != 'agent' if own is None else own
     if closed or host not in ('claude', 'codex') or handoff_mode(store) != 'auto':
         return None
     state = task['data'].get('handoff_state') or {}
@@ -977,21 +987,17 @@ def auto_handoff(store, task, session, text, kind, host, closed=False, terminal=
     if not handoff_ready(state) and not (ceiling and state.get('state') in ASK_STATES):
         return None
     if during_turn:
-        try:
-            with store.lock('task:' + task['id']):
-                current = store.get(task['id'])
-                store.save(current, current['status'], 'handoff_deferred',
-                           dict({'reason': 'the prompt arrived during a turn; the next request after it hands off',
-                                 'session': session, 'layer': 'context'}, **({'ceiling': True} if ceiling else {})))
-        except (RuntimeError, ValueError):
-            pass
-        return None
+        return _defer(store, task, session, 'the prompt arrived during a turn; the next request after it hands off', ceiling)
     from . import typist
     terminal = typist.detect() if terminal is None else terminal
     # A retry types /clear itself where it can: the mod's attempt is the one that did not take effect (2026-11-24).
     mod = host == 'claude' and mod_present(store, session) and not (retry_ready(state) and terminal)
     if not terminal and not mod:
         return None
+    if host == 'claude' and dictating(store, terminal):
+        return _defer(store, task, session, 'the user is dictating; the next request hands off', ceiling)
+    if typing or (host == 'claude' and not own and not mod_present(store, session) and not typist.input_free(terminal)):
+        return _defer(store, task, session, 'the user is typing; the next request hands off', ceiling)
     if ceiling and state.get('state') in ASK_STATES:
         task = ceiling_checkpoint(store, task, 'prompt')
     # Below the ceiling too: the request may answer the last answer ("네 진행해" to "… 진행할까요?"), which the fresh
@@ -1015,8 +1021,10 @@ def auto_handoff(store, task, session, text, kind, host, closed=False, terminal=
                                                                'layer': 'context'},
                                                               **({'ceiling': True, 'kind': kind} if ceiling else {}),
                                                               **({'attempt': attempt} if attempt > 1 else {})))
-    steps = typist.handoff_steps(host, typist.clear_presses(text), expect=text.split('\n')[0][:60],
-                                 mod_grace=MOD_GRACE_SECONDS if mod else 0)
+    # Only the user's own request comes back into the input when it is blocked (measured 2.1.355): after anyone else's,
+    # ctrl+u could only erase what the user began to type.
+    steps = typist.handoff_steps(host, typist.clear_presses(text) if own else 0, expect=text.split('\n')[0][:60],
+                                 mod_grace=MOD_GRACE_SECONDS if mod else 0, request=text if own else '')
     (spawn or typist.spawn)(terminal, steps, store.home / 'hooks.log', home=store.home, task=task['id'])
     # Codex keeps its prompt hook's block (measured 0.166); its typist confirms the pane by the block on screen
     live = data.get('context_live') or {}
@@ -1028,6 +1036,19 @@ def auto_handoff(store, task, session, text, kind, host, closed=False, terminal=
     return {'decision': 'block', 'reason': (
         HANDOFF_PREFIX + ' (context %s tokens >= handoff point %s). Your request is carried over '
         'and runs there by itself; there is nothing to retype.' % (_k(live.get('tokens')), _k(state.get('limit'))))}
+
+
+def _defer(store, task, session, reason, ceiling):
+    """The handoff was ready but waits: the ledger says why. Returns None, so the prompt goes through."""
+    try:
+        with store.lock('task:' + task['id']):
+            current = store.get(task['id'])
+            store.save(current, current['status'], 'handoff_deferred',
+                       dict({'reason': reason, 'session': session, 'layer': 'context'},
+                            **({'ceiling': True} if ceiling else {})))
+    except (RuntimeError, ValueError):
+        pass
+    return None
 
 
 READY_STATES = ('checkpointed', 'told')  # the handoff is ready and no one has started it yet
@@ -1111,7 +1132,7 @@ CONTINUE_TEXT = ('Continue the unfinished task. Orbit started this fresh context
                  'past the handoff point; the user asked nothing new.')
 
 
-def continue_in_fresh_context(store, task, session, host, terminal, spawn=None):
+def continue_in_fresh_context(store, task, session, host, terminal, spawn=None, by_mod=False):
     """The supervisor's automatic handoff: work remains, the turn has ended and nobody typed. Caller holds the lock.
 
     The handoff used to start only from the user's next request (auto_handoff), so a session past the point with
@@ -1119,7 +1140,10 @@ def continue_in_fresh_context(store, task, session, host, terminal, spawn=None):
     Claude task for 25 minutes after the manager had decided "checkpoint, then continue in a fresh context". The
     user: when the work must go on, the handoff is automatic. A continuation request is carried instead of the
     user's, with the checkpoint's next step; the typist clears or opens a new conversation in this session's own
-    pane, which the supervisor has just read as stopped with an empty input. Returns True when it started."""
+    pane, which the supervisor has just read as stopped with an empty input. Returns True when it started.
+
+    `by_mod`: the input holds a draft the user left alone (supervision.hand_off_with_draft), so nothing can be typed. The
+    mod that asked performs it (its /clear leaves the draft where it is); the typist only watches the takeover."""
     data = task['data']
     state = data.get('handoff_state') or {}
     if (not terminal or host not in ('claude', 'codex') or handoff_mode(store) != 'auto'
@@ -1137,11 +1161,14 @@ def continue_in_fresh_context(store, task, session, host, terminal, spawn=None):
         data['carried_prompt']['answer'] = answer        # the report the user was reading: shown again after the clear
     attempt = _start_attempt(state)
     state.update(state='auto', auto_at=now(), panel=terminal.get('target'), by='supervisor')
-    store.save(task, task['status'], 'handoff_auto', dict({'terminal': terminal.get('kind'), 'mod': False, 'by': 'supervisor',
-                                                           'layer': 'context'}, **({'attempt': attempt} if attempt > 1 else {})))
+    if by_mod:
+        state.update(claimed_by='mod', claimed_at=now())
+    store.save(task, task['status'], 'handoff_auto', dict({'terminal': terminal.get('kind'), 'mod': by_mod, 'by': 'supervisor',
+                                                           'layer': 'context'}, **({'attempt': attempt} if attempt > 1 else {}),
+                                                          **({'draft': True} if by_mod else {})))
     from . import typist
     # No ctrl+u: the input was just read empty, and erasing could only ever remove what the user began to type.
-    steps = typist.handoff_steps(host, presses=0, settle=0.3, expect=None)
+    steps = typist.handoff_steps(host, presses=0, settle=0.3, expect=None, request='', mod_grace=MOD_GRACE_SECONDS if by_mod else 0)
     (spawn or typist.spawn)(terminal, steps, store.home / 'hooks.log', home=store.home, task=task['id'])
     return True
 
@@ -1160,6 +1187,70 @@ def mod_hello(store, session):
 
 def mod_present(store, session):
     return bool(session and background_on(store) and store.preference(MOD_KEY + session))
+
+
+def dictating(store, terminal=None, probe=None, parents=None, reader=None):
+    """How it is known that the user is speaking into this Claude Code session now ('listen', 'microphone', 'screen'), or
+    None. Called by the session's own hook or mod.
+
+    Measured 2.1.355, 2026-12-23: a request a hook blocks comes back into the input, and that, or anything the mod writes
+    there, ends the dictation: the words spoken after it are lost. So while someone speaks nothing is blocked to hand
+    off and nothing is written. /clear itself leaves the dictation running. Three signs, the cheapest first: Orbit's own
+    listening for one turn (it types into the pane the keyboard is in, which can be this one), the microphone running for
+    this session's process (audio.speaking_here), and what the pane shows (wake.dictating: the moments before the
+    microphone opens and after it closes)."""
+    from . import audio, listen, typist, wake
+    if any(how in SPOKEN_TURNS for _, how in listen.running(store.home)):
+        return 'listen'
+    if audio.speaking_here(probe=probe, parents=parents):
+        return 'microphone'
+    if terminal and wake.dictating((reader or typist.read_pane)(terminal, terminal['target'])):
+        return 'screen'
+    return None
+
+
+SPOKEN_TURNS = ('hold', 'listen', 'walkie')  # a turn that ends; a conversation (continuous, pinned) stays open for hours
+TYPING_KEY = 'typing:claude:'
+TYPING_SECONDS = 10      # the prompt's own hook reads the word right after the mod gave it
+
+
+def mod_typing(store, session):
+    """The mod read a draft in the input as a prompt the user did not send arrived; that prompt's hook runs next.
+    Returns whether a handoff waits for the draft (the mod then says so)."""
+    if not session:
+        return False
+    store.preference(TYPING_KEY + session, now())
+    binding = store.session_task(session)
+    if not binding or not binding.get('task_id') or handoff_mode(store) != 'auto':
+        return False
+    state = store.get(binding['task_id'])['data'].get('handoff_state') or {}
+    return state.get('session') == session and handoff_ready(state)
+
+
+DRAFTS_KEPT = 20
+
+
+def drafts_folder(store):
+    """Where the mod writes the user's words before it writes over their input (one file each, the newest twenty)."""
+    folder = store.home / 'drafts'
+    folder.mkdir(mode=0o700, exist_ok=True)
+    try:
+        for old in sorted(folder.glob('*.txt'), key=lambda path: path.stat().st_mtime, reverse=True)[DRAFTS_KEPT:]:
+            old.unlink()
+    except OSError:
+        pass                                             # another session's hello removed it first
+    return str(folder)
+
+
+def typing_told(store, session):
+    """Whether the mod said so for the prompt being handled. Read once: it must not hold the user's own request back,
+    which may follow within seconds."""
+    said = store.preference(TYPING_KEY + session) if session else None
+    if not said:
+        return False
+    with store.db:
+        store.db.execute('DELETE FROM preferences WHERE key=?', (TYPING_KEY + session,))
+    return _within(said, TYPING_SECONDS)
 
 
 def claim_handoff(store, session, by):
