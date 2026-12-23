@@ -21,12 +21,19 @@ type World = {
   clearEmpties?: boolean  // a Claude Code whose /clear empties the box
   files?: string[]     // what the mod wrote to a file
   heard?: string[]     // prompts as they reached Orbit
+  busy?: boolean       // a turn runs in the session
+  inflight?: string[]  // messages Orbit was asked to carry with the handoff under way
+  held?: { text: string | null; as_user: boolean }  // what Orbit gives back when the handoff ends before it began
+  refuses?: boolean    // Claude Code does not take a plugin's prompt
+  ended?: boolean      // the turn ended before the plugin's prompt entered: Orbit hands off on it
+  over?: boolean       // Orbit has no handoff under way: it carries nothing
 }
 
 function play(on: any, world: World) {
   const clock = mock.clock(on)
   let typing = false
   on('session.id', () => ({ value: 'session-1' }))
+  on('session.info', () => ({ value: { state: { status: world.busy ? 'busy' : 'idle' } } }))
   on('ui.toast', () => ({ value: undefined }))
   on('prompt.change', (_: unknown, e: { text: string }) => ({ text: e.text }))
   on('prompt.read', () => ({ value: { text: world.box, cursor: world.box.length } }))
@@ -60,11 +67,32 @@ function play(on: any, world: World) {
       return said({ typing: true })
     }
     if (argv.includes('--taken-over')) return said({ taken_over: true })
-    if (argv.includes('--failed')) return said({ recorded: true })
+    if (argv.includes('--failed')) {
+      world.calls.push('failed:' + argv[argv.length - 1])
+      return said({ recorded: true })
+    }
+    if (argv.includes('--release')) {
+      world.calls.push('release')
+      return said({ released: true, ...world.held })
+    }
+    if (argv.includes('--inflight')) {
+      if (world.over) return said({ carried: false }, 1)
+      world.inflight = [...(world.inflight ?? []), argv[argv.length - 1]]
+      return said({ carried: true })
+    }
     world.calls.push('claim')
     return said({ claimed: true, task: 'task-1', carry_line: 'CARRY' })
   })
-  on('prompt.submit', async (_: unknown, e: Sender) => {
+  on('prompt.submit', async (_: unknown, e: Sender & { origin?: { asUser?: boolean }; wait?: boolean }) => {
+    if (e.origin?.kind === 'plugin' && e.text !== 'CARRY') {
+      if (world.refuses) return { drop: 'a Stop stands' }
+      if (world.ended) {
+        world.busy = false
+        return { drop: 'UserPromptSubmit operation blocked by hook:\n' + PREFIX + ' (context 332k tokens).' }
+      }
+      world.submitted.push((e.origin.asUser ? 'user: ' : 'plugin: ') + e.text)
+      return { text: e.text }
+    }
     if (e.text === 'CARRY') {
       world.submitted.push(e.text)
       return { text: e.text }
@@ -220,4 +248,91 @@ test('should /clear empty the box, the draft is put back', async ($, on) => {
   await send($, play(on, w), w, helper)
   expect(w.box).toBe('just began')
   expect(w.files?.[0]).toContain('|just began')
+})
+
+const notice: Sender = { text: '<task-notification>the build finished</task-notification>', origin: { kind: 'task-notification' } }
+
+test('a notification that waited behind the blocked request starts no turn: it goes along with the handoff', async ($, on) => {
+  const w = world()
+  const clock = play(on, w)
+  const answer = await $.prompt.submit({ ...person('add csv'), wait: false })
+  expect(answer.drop).toContain(PREFIX)
+  for (const origin of [{ kind: 'task-notification' }, { kind: 'peer' }]) {
+    const next = await $.prompt.submit({ ...notice, origin, wait: false })   // before the mod's own 200 ms are over
+    expect(next.drop).toContain('under way')
+  }
+  expect(w.heard).toEqual(['add csv'])
+  expect(w.inflight).toEqual([notice.text, notice.text])
+  await clock.advance(200)
+  await clock.advance(1000)
+  expect(w.calls.filter(call => call !== 'fill:')).toEqual(['claim', 'clear'])
+  expect(w.submitted).toEqual(['CARRY'])
+})
+
+test('a notification with no handoff under way, or one Orbit does not carry, goes through (control)', async ($, on) => {
+  const w = world({ over: true })
+  const clock = play(on, w)
+  await $.prompt.submit({ ...notice, wait: false })
+  expect(w.inflight).toBeUndefined()
+  expect(w.heard).toEqual([notice.text])
+  await clock.advance(200)
+  await clock.advance(1000)
+  await $.prompt.submit({ ...person('add csv'), wait: false })
+  await $.prompt.submit({ ...notice, wait: false })
+  expect(w.heard).toEqual([notice.text, 'add csv', notice.text])
+})
+
+async function overtaken($: any, on: any, w: World, prompt: Sender) {
+  const clock = play(on, w)
+  await send($, clock, w, prompt)
+  for (let i = 0; i < 12; i++) await clock.advance(200)
+}
+
+test('a turn began before the /clear: it is not asked for, and the request goes into that turn as the person sent it', async ($, on) => {
+  const w = world({ busy: true, held: { text: 'add csv [cut', as_user: true } })
+  await overtaken($, on, w, person('add csv, and all of the rest'))
+  expect(w.calls).toEqual(['claim', 'fill:', 'release'])
+  expect(w.submitted).toEqual(['user: add csv, and all of the rest'])
+  expect(w.box).toBe('')
+})
+
+test('…what others sent goes under the plugin\'s name, and Orbit\'s own continuation nowhere', async ($, on) => {
+  const w = world({ busy: true, held: { text: '[orbit] held: ' + HELPER, as_user: false } })
+  await overtaken($, on, w, helper)
+  expect(w.calls).toEqual(['claim', 'release'])
+  expect(w.submitted).toEqual(['plugin: [orbit] held: ' + HELPER])
+})
+
+test('…a request with no text to give back submits nothing (control)', async ($, on) => {
+  const w = world({ busy: true, held: { text: null, as_user: false } })
+  await overtaken($, on, w, helper)
+  expect(w.submitted).toEqual([])
+})
+
+test('…kept until that turn ended, it hands off, and the mod takes that handoff itself', async ($, on) => {
+  const w = world({ busy: true, ended: true, held: { text: 'add csv', as_user: true } })
+  await overtaken($, on, w, person('add csv'))
+  expect(w.calls).toEqual(['claim', 'fill:', 'release', 'claim', 'clear'])
+  expect(w.submitted).toEqual(['CARRY'])
+  expect(w.box).toBe('')
+})
+
+test('…refused by Claude Code, the request is back in the box, after what they typed since', async ($, on) => {
+  const w = world({ busy: true, refuses: true, held: { text: 'add csv', as_user: true } })
+  await overtaken($, on, w, person('add csv'))
+  expect(w.box).toBe('add csv')
+  expect(w.submitted).toEqual([])
+})
+
+test('the blocked prompt still counts as work for a moment: the /clear waits for it (control)', async ($, on) => {
+  const w = world({ busy: true })
+  const clock = play(on, w)
+  await $.prompt.submit({ ...helper, wait: false })
+  await clock.advance(200)
+  await clock.advance(200)
+  w.busy = false
+  for (let i = 0; i < 4; i++) await clock.advance(200)
+  await clock.advance(1000)
+  expect(w.calls).toEqual(['claim', 'clear'])
+  expect(w.submitted).toEqual(['CARRY'])
 })

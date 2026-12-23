@@ -709,6 +709,59 @@ def tail_lines(path, limit=TAIL_BYTES):
     return lines[1:] if size > limit else lines
 
 
+# Rows of a Claude Code transcript that a turn does not begin with: commands typed at an idle input, and their output.
+NO_TURN = ('<command-', '<local-command', '<bash-', 'Caveat: ')
+TURN_ENDS = ('stop_hook_summary', 'turn_duration')
+
+
+def turn_at_work(path=None, since=None, lines=None):
+    """True when the end of a Claude Code transcript shows a turn that has not ended. False when it ended, or no row says.
+    `since`: when the session last stopped (the ledger's time): a row from before it belongs to the turn that stopped,
+    also while the host has not written that turn's summary yet.
+
+    A teammate's message, and at times a background task's notification, starts a turn without a prompt hook, so the
+    ledger still said "stopped" and the user's next message, typed into that turn, was held for a handoff whose /clear
+    only waited behind it: 4 of the 7 failed handoffs of 2026-12-22 and 23 (the other 3: mod_inflight). The host writes
+    each message as it comes and a summary when the Stop hooks ran, so the last of these rows tells."""
+    if lines is None:
+        try:
+            lines = tail_lines(path, 1_000_000)
+        except (OSError, TypeError):
+            return False
+    for line in reversed(lines):
+        if '"type":"assistant"' not in line and '"type":"user"' not in line and '"type":"system"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict) or row.get('isSidechain'):
+            continue
+        if row.get('type') == 'system':
+            if row.get('subtype') in TURN_ENDS:
+                return False
+            continue
+        if since and (row.get('timestamp') or '').replace('Z', '+00:00') <= since:
+            return False
+        if row.get('type') == 'assistant':
+            return not row.get('isApiErrorMessage')      # a turn that an API error ended runs no Stop hook
+        if row.get('type') != 'user' or row.get('isCompactSummary') or row.get('isVisibleInTranscriptOnly'):
+            continue
+        content = (row.get('message') or {}).get('content')
+        if isinstance(content, list):
+            if any(isinstance(part, dict) and part.get('type') == 'tool_result' for part in content):
+                return True
+            content = ' '.join(part.get('text') or '' for part in content if isinstance(part, dict))
+        text = str(content or '').strip()
+        if text.startswith('[Request interrupted'):
+            return False
+        if text.startswith('Stop hook feedback'):
+            return True
+        if text and not row.get('isMeta') and not text.startswith(NO_TURN):
+            return True
+    return False
+
+
 def measure_transcript(path, limit=TAIL_BYTES, sidechain=False):
     """Latest context size in a Claude Code transcript or a Codex rollout file; None when unknown. `limit`: how much
     of the end is read (the tool-call hook tries a short end first, midturn.py). `sidechain`: the file is a
@@ -1009,7 +1062,7 @@ def auto_handoff(store, task, session, text, kind, host, closed=False, terminal=
         state = data.get('handoff_state') or {}
         if state.get('session') != session or not handoff_ready(state):
             return None
-        _carry(data, text, session)
+        _carry(data, _whole(store, task['id'], '', text), session, own=bool(own))
         if answer:
             data['carried_prompt']['answer'] = answer
         if ceiling:
@@ -1102,7 +1155,40 @@ def _carry(data, text, session, **extra):
     if (state.get('state') == 'auto_failed' and old.get('text') and old.get('from_session') == session
             and not old.get('served_to') and not old.get('consumed_at')):
         text = old['text'] if not text or text == old['text'] else old['text'] + '\n\n' + text
+        if 'own' in extra:
+            extra['own'] = bool(extra['own'] and old.get('own'))
     data['carried_prompt'] = dict({'text': text[:4000], 'at': now(), 'from_session': session}, **extra)
+
+
+CARRIED_CHARS = 4000
+
+
+def _whole(store, task_id, before, text):
+    """`before` and a message added to it, within what a carried request may hold. A message too long for it (a
+    teammate's report) is kept whole in the task's folder, and its beginning travels with the path."""
+    if len(before) + len(text) <= CARRIED_CHARS:
+        return before + text
+    folder = store.home / 'runs' / task_id
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path = folder / ('inflight-%s.txt' % re.sub(r'\D', '', now())[:20])
+    path.write_text(text, encoding='utf-8')
+    path.chmod(0o600)
+    note = '\n[… cut here; the whole message, %d characters: %s]' % (len(text), path)
+    return before + text[:max(200, CARRIED_CHARS - len(before) - len(note))] + note
+
+
+def mod_inflight(store, session, text):
+    """The mod stopped a notification or a teammate's message that was about to start a turn in the session it is
+    handing off; a prompt hook does not run for all of them. 3 of the 7 failed handoffs of 2026-12-22 and 23: one waited in the host's
+    queue and ran a turn 20 to 90 ms after the request was blocked, and the /clear waited behind it. It goes along, as
+    a prompt would (carry_inflight). True when it is carried; False: the mod lets it through."""
+    binding = store.session_task(session) if session else None
+    if not binding or not binding.get('task_id') or not (text or '').strip():
+        return False
+    try:
+        return bool(carry_inflight(store, store.get(binding['task_id']), session, text.strip()))
+    except (OSError, ValueError):
+        return False
 
 
 def carry_inflight(store, task, session, text):
@@ -1119,9 +1205,11 @@ def carry_inflight(store, task, session, text):
                 return None
             carried = data.get('carried_prompt') or {}
             if carried.get('text') and carried.get('from_session') == session and not carried.get('served_to'):
-                carried['text'] = (carried['text'] + '\n\n' + text)[:4000]
+                carried['text'] = _whole(store, task['id'], carried['text'] + '\n\n', text)
+                carried['own'] = False                   # no longer the user's words alone (release_held)
             else:
-                data['carried_prompt'] = {'text': text[:4000], 'at': now(), 'from_session': session}
+                data['carried_prompt'] = {'text': _whole(store, task['id'], '', text), 'at': now(), 'from_session': session,
+                                          'own': False}
             store.save(current, current['status'], 'handoff_inflight_carried',
                        {'session': session, 'chars': len(text), 'layer': 'context'})
     except (RuntimeError, ValueError):
@@ -1153,7 +1241,7 @@ def continue_in_fresh_context(store, task, session, host, terminal, spawn=None, 
     old = data.get('carried_prompt') or {}
     answer = old.get('answer') if old.get('from_session') == session and old.get('answer') else previous_answer(data, session)
     if retry_ready(state) and old.get('text') and old.get('from_session') == session and not old.get('served_to'):
-        _carry(data, '', session, by='supervisor')   # the request the failed attempt carried is still the one to do
+        _carry(data, '', session, by='supervisor', own=old.get('own', False))   # the request the failed attempt carried is still the one to do
     else:
         data['carried_prompt'] = {'text': (CONTINUE_TEXT + (' Next step from the checkpoint: ' + next_step if next_step else ''))[:4000],
                                   'at': now(), 'from_session': session, 'by': 'supervisor'}
@@ -1310,13 +1398,51 @@ def typist_claim(store, task_id):
         return 'typist'
 
 
-def auto_failed(store, task_id, reason):
-    """The typist could not hand off: fall back to telling. The request stays carried for a manual /clear."""
+HELD_FOR_YOU = ('[orbit] This was held for a fresh context, but the session went back to work before the handoff began. It is '
+                'for you now:\n\n')
+
+
+def release_held(store, session, reason, by='mod'):
+    """A turn began after the prompt was blocked and before /clear: the handoff ends here, waits for the next occasion,
+    and what it held goes back to the session at work. A teammate's message starts such a turn past every hook (measured
+    2.1.355), and the held request had no one to answer it: live, 2026-12-23 16:48 KST, nothing in two minutes. Returns
+    {'text', 'as_user'} (the text None when it was Orbit's own continuation), or None when `by` holds no handoff."""
+    binding = store.session_task(session) if session else None
+    if not binding or not binding.get('task_id'):
+        return None
+    try:
+        with store.lock('task:' + binding['task_id']):
+            task = store.get(binding['task_id'])
+            data = task['data']
+            state = data.get('handoff_state') or {}
+            if state.get('state') != 'auto' or state.get('session') != session or state.get('claimed_by') != by:
+                return None
+            before = attempts(state) - 1                 # this one never began
+            for key in ('claimed_by', 'claimed_at', 'auto_at', 'attempts'):
+                state.pop(key, None)
+            state.update({'state': 'auto_failed', 'attempts': before} if before else {'state': 'checkpointed'})
+            carried = data.get('carried_prompt') or {}
+            text = None
+            if (carried.get('text') and 'own' in carried and carried.get('from_session') == session
+                    and not carried.get('served_to')):
+                text = carried['text']
+                carried.update(served_to=session, consumed_at=now())
+            store.save(task, task['status'], 'handoff_deferred', {'reason': str(reason)[:200], 'session': session,
+                                                                 'released': bool(text), 'layer': 'context'})
+    except (RuntimeError, ValueError):
+        return None
+    as_user = bool(text and carried.get('own'))
+    return {'text': text if as_user or not text else HELD_FOR_YOU + text, 'as_user': as_user}
+
+
+def auto_failed(store, task_id, reason, at=None):
+    """The typist could not hand off: fall back to telling. The request stays carried for a manual /clear. `at`: the
+    attempt that failed, by its start; a later one is not its to end."""
     try:
         with store.lock('task:' + task_id):
             task = store.get(task_id)
             state = task['data'].get('handoff_state') or {}
-            if state.get('state') == 'auto':
+            if state.get('state') == 'auto' and at in (None, state.get('auto_at')):
                 state.update(state='auto_failed', failed_at=now())
                 store.save(task, task['status'], 'handoff_auto_failed',
                            {'reason': str(reason)[:200], 'attempt': attempts(state), 'retry': retry_ready(state),

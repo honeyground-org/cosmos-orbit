@@ -132,25 +132,89 @@ async function keep($: EngineInterface, session: string, text: string): Promise<
   }
 }
 
-async function handOff($: EngineInterface, session: string, task: string, carryLine: string): Promise<void> {
+async function handOff($: EngineInterface, session: string, task: string, carryLine: string, sent = ''): Promise<void> {
   handing = true
+  leaving = session
   try {
-    await handOffNow($, session, task, carryLine)
+    await handOffNow($, session, task, carryLine, sent)
   } finally {
     handing = false
+    leaving = ''
   }
 }
 
-async function handOffNow($: EngineInterface, session: string, task: string, carryLine: string): Promise<void> {
+// Orbit gives the handoff it just started to exactly one: this mod, or its typist (then null).
+async function take($: EngineInterface, session: string): Promise<{ task: string; carryLine: string } | null> {
+  leaving = session
+  const claim = await orbit($, ['handoff-claim', '--session', session])
+  if (claim.ok && typeof claim.out.carry_line === 'string' && typeof claim.out.task === 'string') {
+    return { task: claim.out.task, carryLine: claim.out.carry_line }
+  }
+  leaving = ''
+  return null
+}
+
+// A command the mod runs waits until the session is idle. When a turn began after all, the /clear would run behind it,
+// minutes later and unannounced, so it is not asked for: the turn goes on, and what was held goes to it. Claude
+// Code says `busy` for a moment after the blocked prompt too, so it is given a little time.
+async function working($: EngineInterface): Promise<boolean> {
+  for (let look = 0; look < IDLE_LOOKS; look++) {
+    try {
+      if ((await $.session.info()).state?.status !== 'busy') return false
+    } catch {
+      return false // a Claude Code that cannot say
+    }
+    await $.clock.sleep(IDLE_GAP_MS)
+  }
+  return true
+}
+const IDLE_LOOKS = 10
+const IDLE_GAP_MS = 200
+
+// What Orbit held goes into the running turn: the person's request as their own words, exactly as they sent it; anything
+// else, or a request others joined, under the plugin's name. Claude Code may keep it for the end of that turn (measured
+// 2.1.355); Orbit then blocks it and hands off, and this mod's own prompt hook does not run for its own prompt, so the
+// handoff is taken here. Refused otherwise, it goes back into the box, as a blocked prompt does.
+async function giveBack($: EngineInterface, session: string, text: string, asUser: boolean): Promise<void> {
+  let refused = ''
+  try {
+    const answer = await $.prompt.submit(asUser ? { text, asUser: true, wait: false } : { text, wait: false })
+    if (typeof answer.drop === 'string') refused = answer.drop
+  } catch (error) {
+    refused = String(error)
+  }
+  if (!refused || refused.includes(inflight)) return
+  if (refused.includes(prefix)) {
+    if (leaving) return
+    const claim = await take($, session)
+    if (claim) await handOff($, session, claim.task, claim.carryLine, asUser ? text : '')
+    return
+  }
+  const box = (await boxText($)) ?? ''
+  await $.prompt.fill({ text: box ? box + '\n' + text : text, mode: 'replace' })
+  $.ui.toast('Orbit: your message is back in the input; press Enter to send it (' + refused.slice(0, 80) + ')')
+}
+
+async function handOffNow($: EngineInterface, session: string, task: string, carryLine: string, sent: string): Promise<void> {
   $.ui.toast('Orbit: handing off to a fresh session')
   try {
     await takeOutReturned($, session)
+    if (await working($)) {
+      const held = await orbit($, ['handoff-claim', '--session', session, '--release', 'a turn began before the /clear; the request went into it'])
+      leaving = ''                                       // from here on a message is let through again
+      if (typeof held.out.text === 'string') {
+        const asUser = held.out.as_user === true
+        void giveBack($, session, asUser && sent ? sent : held.out.text, asUser).catch(() => undefined)
+      }
+      $.ui.toast('Orbit: the session went back to work; what you sent goes to it, and the handoff follows later')
+      return
+    }
     const before = (await boxText($)) ?? ''
-    const sent = sentByPerson
+    const count = sentByPerson
     await $.command.run({ command: 'clear', args: '' })
     // Measured: /clear leaves the box alone. Should a later Claude Code empty it, the draft is put back.
     const after = (await boxText($)) ?? ''
-    if (before.trim() && !after.trim() && sent === sentByPerson) {
+    if (before.trim() && !after.trim() && count === sentByPerson) {
       await keep($, session, before)
       await $.prompt.fill({ text: before, mode: 'replace' })
     }
@@ -198,6 +262,7 @@ async function lookAtDraft($: EngineInterface): Promise<void> {
   await handOff($, session, claim.out.task, claim.out.carry_line)
 }
 
+let leaving = ''                 // the session a handoff is under way in, from Orbit's block to the end of the handoff
 let sentByPerson = 0             // prompts the person sent: a box they emptied themselves is not put back
 let looking = false
 let greeted = ''                 // the session this mod last told Orbit it is loaded in
@@ -231,6 +296,13 @@ export const register: Register = on => {
     // and that request hands off. Reading the box costs no process; one runs only when there is a draft.
     const mine = e.origin?.kind === 'composer'
     const theirs = e.origin !== undefined && !PERSON.includes(e.origin.kind)
+    // A teammate's message or a background task's notification that waited in the queue starts a turn 20 to 90 ms after
+    // the request was blocked, and the /clear waited behind that turn. Orbit carries it along. Its prompt hook would not
+    // do: it does not run for a teammate's message.
+    if (session && theirs && leaving === session && e.text.trim()) {
+      const carried = await orbit($, ['handoff-claim', '--session', session, '--inflight', e.text])
+      if (carried.out.carried === true) return { drop: inflight + '; this message goes with it to the fresh session.' }
+    }
     if (session && theirs && (await boxText($))?.trim()) {
       const told = await orbit($, ['handoff-claim', '--typing', '--session', session])
       if (told.out.waits === true) $.ui.toast('Orbit: a fresh session waits for what you are writing; send it and it goes there')
@@ -255,14 +327,13 @@ export const register: Register = on => {
     // Claude Code wraps a settings hook's reason: "UserPromptSubmit operation blocked by hook:\n<reason>\n\nOriginal
     // prompt: …" (measured 2.1.318), so the reason is looked for inside the drop, not at its start.
     if (typeof result.drop !== 'string' || !result.drop.includes(prefix) || !session) return result
-    const claim = await orbit($, ['handoff-claim', '--session', session])
-    if (!claim.ok || typeof claim.out.carry_line !== 'string' || typeof claim.out.task !== 'string') return result // the typist has it, or nothing waits
-    const carryLine = claim.out.carry_line
-    const task = claim.out.task
+    const claim = await take($, session)
+    if (!claim) return result // the typist has it, or nothing waits
+    const { task, carryLine } = claim
     if (mine) returned.push({ sent: e.text, before: (await boxText($)) ?? '' })
     // Not here: a command run inside a hook the turn waits on is refused. Once this hook returned, the session is
     // idle (the request was blocked) and the clear runs.
-    $.clock.after(200, () => void handOff($, session, task, carryLine))
+    $.clock.after(200, () => void handOff($, session, task, carryLine, mine ? e.text : ''))
     return result
   })
 }

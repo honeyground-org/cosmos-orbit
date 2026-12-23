@@ -318,6 +318,10 @@ def main(argv=None):
                                                                     'writes nothing into the input then')
     claim_cmd2.add_argument('--still', action='store_true', help='Say the draft in the input has stood unchanged for two minutes: '
                                                                  'start the handoff that waits for it, if one does')
+    claim_cmd2.add_argument('--release', metavar='REASON', help='A turn began before the /clear: end the handoff this session '
+                                                                 'took and get back what it held, for that turn')
+    claim_cmd2.add_argument('--inflight', metavar='TEXT', help='A notification or a teammate message that was about to start a '
+                                                                'turn in this session while it is handed off: carry it along')
     claim_cmd2.add_argument('--taken-over', metavar='TASK', help='Whether a fresh session took TASK over (exit 0) or not yet (exit 1)')
     claim_cmd2.add_argument('--failed', metavar='REASON', help='The handoff this session took did not take effect: record '
                                                                'why (Orbit tries again at the next stop)')
@@ -874,6 +878,14 @@ def main(argv=None):
                 failed_task = continuity.mod_failed(store, args.session, args.failed)
                 print(json.dumps({'recorded': bool(failed_task), 'task': failed_task}))
                 return 0 if failed_task else 1
+            if args.release:
+                held = continuity.release_held(store, args.session, args.release)
+                print(json.dumps(dict({'released': bool(held)}, **(held or {}))))
+                return 0 if held else 1
+            if args.inflight is not None:
+                carried = continuity.mod_inflight(store, args.session, args.inflight)
+                print(json.dumps({'carried': carried}))
+                return 0 if carried else 1
             if args.speaking:
                 by = continuity.dictating(store, typist.detect())
                 print(json.dumps({'speaking': bool(by), 'by': by}))

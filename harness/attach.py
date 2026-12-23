@@ -2121,8 +2121,11 @@ def _handle(store, event, payload, host):
         during_turn = False
         if task:
             from . import supervision
+            # Read before begin_turn forgets when the session stopped: a turn no prompt hook announced may be running.
+            stopped = supervision.stopped_at(store, task, session) if host == 'claude' else None
+            unseen = bool(stopped) and continuity.turn_at_work(payload.get('transcript_path'), since=stopped)
             try:
-                during_turn = supervision.begin_turn(store, task, session)
+                during_turn = supervision.begin_turn(store, task, session) or unseen
             except RuntimeError:
                 during_turn = True  # unknown: never start a handoff on a guess. A busy reviewer must not prevent the
                 # user's prompt reaching the inbox.
@@ -2140,6 +2143,15 @@ def _handle(store, event, payload, host):
                         hook_log(store, 'host request: %s released %s' % (session, task['id']))
                 except (RuntimeError, ValueError) as error:
                     hook_log(store, 'host request adoption not released: ' + repr(error)[:200])
+            state = (task['data'].get('handoff_state') or {}) if task and not during_turn else {}
+            if state.get('state') == 'auto' and state.get('session') == session and continuity._within(state.get('auto_at'), continuity.INFLIGHT_SECONDS):
+                carried = continuity.carry_inflight(store, task, session, text)  # its turn would hold the /clear back
+                if carried:
+                    try:
+                        supervision.reset_turn(store, task['id'], session)
+                    except (RuntimeError, ValueError):
+                        pass
+                    return carried
             return None  # background-task and monitor notifications never create or change a task
         def refused(reply):
             """A prompt Orbit blocks runs no turn, so no Stop hook closes the turn it opened (measured 2026-11-05 in
